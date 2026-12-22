@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/cpro/agent-pair/pkg/mux"
@@ -54,6 +55,18 @@ func sessionScope() string {
 	for _, key := range []string{"TMUX_PANE", "ZELLIJ_PANE_ID", "HERDR_PANE_ID"} {
 		if value := os.Getenv(key); value != "" {
 			return key + ":" + value
+		}
+	}
+	// Do not scope a nested tmux, zellij, or herdr session by an inherited
+	// outer WEZTERM_PANE when the inner multiplexer's pane variable is absent.
+	if os.Getenv("TMUX") == "" && os.Getenv("ZELLIJ") == "" && os.Getenv("HERDR_SESSION") == "" {
+		if pane := os.Getenv("WEZTERM_PANE"); pane != "" {
+			if id, err := strconv.ParseUint(pane, 10, 64); err == nil && strconv.FormatUint(id, 10) == pane {
+				if socket := os.Getenv("WEZTERM_UNIX_SOCKET"); socket != "" {
+					return "WEZTERM_PANE:" + pane + ":" + filepath.Clean(socket)
+				}
+				return "WEZTERM_PANE:" + pane
+			}
 		}
 	}
 	if cwd, err := os.Getwd(); err == nil {

@@ -14,11 +14,24 @@ import (
 	"github.com/cpro/agent-pair/pkg/session"
 )
 
+func clearMuxEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"TMUX", "TMUX_PANE",
+		"ZELLIJ", "ZELLIJ_PANE_ID",
+		"HERDR_PANE_ID", "HERDR_SESSION",
+		"WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "WEZTERM_EXECUTABLE",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
 func setupTestEnv(t *testing.T) string {
 	t.Helper()
 	tempDir := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", tempDir)
 	t.Setenv("HOME", tempDir)
+	clearMuxEnv(t)
 
 	// Create mock binaries for tmux and opencode
 	binDir := filepath.Join(tempDir, "bin")
@@ -261,6 +274,9 @@ func TestPrintUsage(t *testing.T) {
 	}
 	if !strings.Contains(out, "COMMANDS:") || !strings.Contains(out, "start") {
 		t.Errorf("usage output missing commands")
+	}
+	if !strings.Contains(out, "wezterm") {
+		t.Errorf("usage output missing wezterm")
 	}
 }
 
@@ -640,6 +656,144 @@ func TestRunStart(t *testing.T) {
 	})
 }
 
+func TestRunStartWezTermLifecycle(t *testing.T) {
+	tempDir := setupTestEnv(t)
+	clearMuxEnv(t)
+
+	binDir := filepath.Join(tempDir, "bin")
+	stateFile := filepath.Join(tempDir, "wezterm-panes.json")
+	transcript := filepath.Join(tempDir, "wezterm-transcript")
+	buf := filepath.Join(tempDir, "wezterm-buf")
+	killed := filepath.Join(tempDir, "wezterm-killed")
+	if err := os.WriteFile(stateFile, []byte(`[{"pane_id":0}]`), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	weztermScript := `#!/bin/sh
+state='` + stateFile + `'
+transcript='` + transcript + `'
+buf='` + buf + `'
+killed='` + killed + `'
+case "$3" in
+  list)
+    cat "$state"
+    ;;
+  split-pane)
+    echo '[{"pane_id":0},{"pane_id":11}]' > "$state"
+    echo "11"
+    ;;
+  get-text)
+    echo "OpenCode Ask anything"
+    if [ -f "$transcript" ]; then cat "$transcript"; fi
+    ;;
+  send-text)
+    if [ "$AGENT_PAIR_MOCK_SEND_FAIL" = "1" ]; then
+      echo "send failed" >&2
+      exit 1
+    fi
+    if [ "$6" = "--no-paste" ]; then
+      id=$(sed -n 's/.*\[ CQ [^ ]* -> [^ ]* #\([0-9a-zA-Z]*\) \].*/\1/p' "$buf" | head -n1)
+      if [ -n "$id" ]; then
+        printf '[ CQ muse -> gemini #%s ]\nresponse from wezterm\n[ muse over #%s ]\n' "$id" "$id" >> "$transcript"
+      fi
+    else
+      cat > "$buf"
+      cat "$buf" >> "$transcript"
+    fi
+    ;;
+  kill-pane)
+    echo "$*" > "$killed"
+    echo '[{"pane_id":0}]' > "$state"
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "wezterm"), []byte(weztermScript), 0755); err != nil {
+		t.Fatalf("failed to write mock wezterm: %v", err)
+	}
+
+	t.Setenv("WEZTERM_PANE", "0")
+	t.Setenv("WEZTERM_UNIX_SOCKET", filepath.Join(tempDir, "gui-sock-42"))
+
+	// Auto-detection selects native WezTerm and runs start -> status -> turn -> stop.
+	if err := runStart([]string{
+		"-mux", "auto",
+		"-follower", "opencode",
+		"-model", "opencode/mock-model-1",
+		"-leader", "agy",
+		"-timeout", "5",
+		"-leader-callsign", "gemini",
+		"-follower-callsign", "muse",
+	}); err != nil {
+		t.Fatalf("runStart with auto wezterm failed: %v", err)
+	}
+
+	sess, err := session.Load()
+	if err != nil {
+		t.Fatalf("session.Load failed: %v", err)
+	}
+	if sess.MuxName != "wezterm" || sess.PaneHandle.PaneID != "11" {
+		t.Fatalf("unexpected session: %+v (handle %+v)", sess, sess.PaneHandle)
+	}
+	if err := runStatus(nil); err != nil {
+		t.Fatalf("runStatus failed: %v", err)
+	}
+	if err := runTurn([]string{"hello", "wezterm"}); err != nil {
+		t.Fatalf("runTurn failed: %v", err)
+	}
+	if err := runStop(nil); err != nil {
+		t.Fatalf("runStop failed: %v", err)
+	}
+	if session.Exists() {
+		t.Fatal("expected session cleared after stop")
+	}
+	if _, err := os.Stat(killed); err != nil {
+		t.Fatalf("expected WezTerm pane to be killed on stop: %v", err)
+	}
+
+	// Startup failure cleans up the newly created WezTerm pane and session metadata.
+	_ = os.Remove(killed)
+	_ = os.Remove(transcript)
+	t.Setenv("AGENT_PAIR_MOCK_SEND_FAIL", "1")
+	err = runStart([]string{
+		"-mux", "wezterm",
+		"-follower", "opencode",
+		"-model", "opencode/mock-model-1",
+		"-leader", "agy",
+		"-timeout", "2",
+	})
+	if err == nil || !strings.Contains(err.Error(), "failed to send bootstrap prompt") {
+		t.Fatalf("expected bootstrap send failure, got %v", err)
+	}
+	if session.Exists() {
+		t.Fatal("startup failure left WezTerm session metadata behind")
+	}
+	if _, err := os.Stat(killed); err != nil {
+		t.Fatalf("startup failure did not close the WezTerm pane: %v", err)
+	}
+
+	// Unreachable WezTerm instance retains session metadata instead of clearing it.
+	if err := session.Save(&session.Session{
+		ID:               "pair-unreachable",
+		MuxName:          "wezterm",
+		PaneHandle:       &mux.PaneHandle{MuxName: "wezterm", PaneID: "11", SessionName: filepath.Join(tempDir, "gui-sock-42")},
+		LeaderAgent:      "agy",
+		LeaderCallsign:   "gemini",
+		FollowerAgent:    "opencode",
+		FollowerCallsign: "muse",
+	}); err != nil {
+		t.Fatalf("session.Save failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "wezterm"), []byte("#!/bin/sh\necho 'connection refused' >&2\nexit 1\n"), 0755); err != nil {
+		t.Fatalf("failed to write failing mock wezterm: %v", err)
+	}
+	if _, err := loadActiveSession(); err == nil || !strings.Contains(err.Error(), "failed to check follower pane") {
+		t.Fatalf("expected pane check error on unreachable server, got %v", err)
+	}
+	if !session.Exists() {
+		t.Fatal("unreachable WezTerm server erroneously cleared session metadata")
+	}
+}
+
 func TestMainProcessHelper(t *testing.T) {
 	if os.Getenv("GO_TEST_SUBPROCESS") != "1" {
 		return
@@ -661,8 +815,18 @@ func runMainSubprocess(t *testing.T, args ...string) (string, string, int) {
 	cmdArgs := []string{"-test.run=TestMainProcessHelper", "--"}
 	cmdArgs = append(cmdArgs, args...)
 
+	cacheDir := t.TempDir()
 	cmd := exec.Command(os.Args[0], cmdArgs...)
-	cmd.Env = append(os.Environ(), "GO_TEST_SUBPROCESS=1", "XDG_CACHE_HOME="+t.TempDir())
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "HOME", "XDG_CACHE_HOME", "TMUX", "TMUX_PANE", "ZELLIJ", "ZELLIJ_PANE_ID", "HERDR_PANE_ID", "HERDR_SESSION", "WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "WEZTERM_EXECUTABLE":
+			continue
+		}
+		env = append(env, entry)
+	}
+	cmd.Env = append(env, "GO_TEST_SUBPROCESS=1", "HOME="+cacheDir, "XDG_CACHE_HOME="+cacheDir)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

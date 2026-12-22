@@ -5,7 +5,7 @@
 
 **Agent-Pair** is an extensible tool and agent skill that enables real-time, inter-process pair programming between autonomous AI coding agents.
 
-It uses terminal multiplexer panes (**tmux**, **zellij**, or **herdr**) as visual IPC channels to pair any supported **Lead Agent** (Antigravity / `agy`, OpenCode, Claude Code, or Codex) with a read-only follower.
+It uses terminal multiplexer panes (**tmux**, **zellij**, **herdr**, or **WezTerm**) as visual IPC channels to pair any supported **Lead Agent** (Antigravity / `agy`, OpenCode, Claude Code, or Codex) with a read-only follower.
 
 ![Agent-Pair Demo](assets/demo.gif)
 
@@ -14,7 +14,7 @@ It uses terminal multiplexer panes (**tmux**, **zellij**, or **herdr**) as visua
 ## Key Features
 
 - **Dynamic Model-Driven Callsigns**: Radio callsigns automatically derive from active model names (e.g. `claude-opus-5`, `gemini-3.8-flash`, `qwen3.6-35b`).
-- **Multi-Multiplexer Support**: Native drivers for **tmux**, **zellij**, and **herdr** with automatic environment detection.
+- **Multi-Multiplexer Support**: Native drivers for **tmux**, **zellij**, **herdr**, and **WezTerm** with automatic environment detection.
 - **Multi-Agent Adapters**: Pluggable drivers for **OpenCode**, **Antigravity (`agy`)**, **Claude Code**, and **Codex**.
 - **Radio CQ Communication Protocol**: Standardized transmission turns (`[ CQ <sender> -> <recipient> #<turn-id> ]` ... `[ <sender> over #<turn-id> ]`) with robust text cleaning and turn extraction. Each turn carries its own id, so a marker left in scrollback or quoted inside a prompt cannot be mistaken for the current reply.
 - **Read-Only Peer Protection**: Follower agents launch with the strongest read-only mode their CLI offers (see [Follower hardening](#follower-hardening)), ensuring only the lead agent makes code modifications.
@@ -62,7 +62,7 @@ Applied automatically in read-only mode (the default), when the installed CLI su
                 │ • tmux   (split/buffer/capture)  │ │ • agy      (gemini callsign)   │
                 │ • zellij (run/write-chars/dump)  │ │ • opencode (model callsign)    │
                 │ • herdr  (pane API / socket)     │ │ • claude   (opus/sonnet/haiku) │
-                │                                  │ │ • codex    (per account)       │
+                │ • wezterm (split/send/get-text)  │ │ • codex    (per account)       │
                 └──────────────────────────────────┘ └────────────────────────────────┘
 ```
 
@@ -106,6 +106,8 @@ agent-pair models claude
 For Claude Code this lists the aliases the installed CLI accepts (`opus`, `sonnet`, `haiku`, ...), each resolving to the latest model behind it.
 
 ### 2. Launch a Pair Programming Session
+If you are already running inside WezTerm, you can launch your lead agent directly without starting `tmux` first. Auto-detection checks active environments in order: `tmux`, `zellij`, `herdr` (when `HERDR_PANE_ID` or `HERDR_SESSION` is set), `wezterm` (when `WEZTERM_PANE` is set to a valid pane ID), and finally a running `herdr` server.
+
 Split the terminal window and initialize a read-only Claude follower on Opus 5 (callsign automatically becomes `claude-opus-5`):
 ```bash
 agent-pair start --leader claude --follower claude --model claude-opus-5
@@ -184,7 +186,7 @@ Detection fails closed: if two hosts' variables are present, or none are, `agent
 | `models [agent]` | Lists the models the chosen agent accepts, read from that CLI where it can report them |
 
 ### Flags for `agent-pair start`
-- `--mux`: Multiplexer (`auto`, `tmux`, `zellij`, `herdr`). Prefer `tmux`: it reports pane ids reliably, so text is always addressed to a verified pane. `zellij` refuses to start a session when it cannot resolve one. `zellij` must be 0.45.0 or newer
+- `--mux`: Multiplexer (`auto`, `tmux`, `zellij`, `herdr`, `wezterm`). Auto-detection checks `tmux`, `zellij`, `herdr` environment variables, `wezterm`, and finally a background `herdr` server, so nested multiplexers inside WezTerm keep using the inner multiplexer and an unrelated `herdr` server does not hijack a native WezTerm session. Prefer `tmux`: it reports pane ids reliably and supports detached splits (`split-window -d`). `wezterm` requires `WEZTERM_PANE` (and inherits `WEZTERM_UNIX_SOCKET` when set; wrappers around the lead agent must preserve them). Every `wezterm cli` call passes `--no-auto-start` so a disconnected instance fails instead of spawning a server, and pins `WEZTERM_UNIX_SOCKET` when present to target the originating instance. Without `WEZTERM_UNIX_SOCKET` (or if a socket path is reused across restarts), pane IDs alone cannot uniquely distinguish multiple WezTerm instances. `wezterm cli split-pane` does not support `--no-focus`, so `agent-pair` avoids automatic `activate-pane` focus restoration rather than risking stealing focus back if you switch tabs or windows. `zellij` refuses to start a session when it cannot resolve one and must be 0.45.0 or newer
 - `--follower`: Peer agent (`claude`, `codex`, `agy`, `opencode`; default `claude`)
 - `--leader`: Leading agent (`agy`, `opencode`, `claude`, `codex`)
 - `--model`: Model ID to pass to the follower agent (e.g. `claude-opus-5`). Required for `opencode`, which otherwise has no safe default; for the other followers it is optional but worth setting, since without it the follower runs on whatever its CLI defaults to and the callsign falls back to the agent name
@@ -194,7 +196,7 @@ Detection fails closed: if two hosts' variables are present, or none are, `agent
 - `--read-only`: Enforce read-only mode on follower (default: `true`)
 - `--cwd`: Working directory (defaults to current directory)
 - `--direction`: Split direction (`horizontal`, `vertical`)
-- `--size`: Split size percentage (default: `45%`). Applied by `tmux` and `herdr`; `zellij run` has no size option for tiled panes, so `zellij` ignores it
+- `--size`: Split size percentage (default: `45%`). Applied by `tmux`, `herdr`, and `wezterm` (`1`–`99%`); `zellij run` has no size option for tiled panes, so `zellij` ignores it
 
 ---
 

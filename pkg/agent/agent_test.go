@@ -134,9 +134,24 @@ func TestSanitizeLaunchCommand(t *testing.T) {
 	}
 
 	// Adapters that set nothing pass a nil map: no assignments appear.
-	for _, arg := range SanitizeLaunchCommand(rawCmd, nil) {
+	nilSanitized := SanitizeLaunchCommand(rawCmd, nil)
+	for _, arg := range nilSanitized {
 		if strings.Contains(arg, "=") {
 			t.Errorf("expected no env assignments for a nil env, got %q", arg)
+		}
+	}
+
+	// All WezTerm IPC variables must be unset for the follower process.
+	for _, name := range []string{"WEZTERM_PANE", "WEZTERM_EXECUTABLE", "WEZTERM_UNIX_SOCKET"} {
+		found := false
+		for i := 0; i+1 < len(nilSanitized); i++ {
+			if nilSanitized[i] == "-u" && nilSanitized[i+1] == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected -u %s in SanitizeLaunchCommand output: %v", name, nilSanitized)
 		}
 	}
 }

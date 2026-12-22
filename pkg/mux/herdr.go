@@ -24,8 +24,16 @@ func (h *HerdrMux) Available() bool {
 	return err == nil
 }
 
+func herdrEnvActive() bool {
+	return os.Getenv("HERDR_PANE_ID") != "" || os.Getenv("HERDR_SESSION") != ""
+}
+
+func (h *HerdrMux) detectEnvActive() bool {
+	return herdrEnvActive()
+}
+
 func (h *HerdrMux) DetectActive() bool {
-	if os.Getenv("HERDR_PANE_ID") != "" || os.Getenv("HERDR_SESSION") != "" {
+	if herdrEnvActive() {
 		return true
 	}
 	out, err := exec.Command("herdr", "status", "server").CombinedOutput()
