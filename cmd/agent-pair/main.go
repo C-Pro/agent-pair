@@ -70,7 +70,7 @@ COMMANDS:
   models    List supported models for an agent
 
 MULTIPLEXERS SUPPORTED:
-  tmux, zellij, herdr (auto-detected from environment)
+  tmux, zellij, herdr, wezterm (auto-detected from environment)
 
 AGENTS SUPPORTED:
   claude, codex, agy, opencode
@@ -94,7 +94,7 @@ EXAMPLES:
 func runStart(args []string) error {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
 
-	muxName := fs.String("mux", "auto", "Multiplexer to use (auto, tmux, zellij, herdr)")
+	muxName := fs.String("mux", "auto", "Multiplexer to use (auto, tmux, zellij, herdr, wezterm)")
 	followerName := fs.String("follower", "claude", "Follower agent (claude, codex, agy, opencode)")
 	leaderName := fs.String("leader", "auto", "Leader agent (auto, agy, opencode, claude, codex)")
 	model := fs.String("model", "", "Model identifier for follower")

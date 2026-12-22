@@ -97,6 +97,7 @@ func SanitizeLaunchCommand(cmd []string, env map[string]string) []string {
 		"-u", "GHOSTTY_RESOURCES_DIR",
 		"-u", "WEZTERM_PANE",
 		"-u", "WEZTERM_EXECUTABLE",
+		"-u", "WEZTERM_UNIX_SOCKET",
 	}
 	keys := make([]string, 0, len(env))
 	for k := range env {
