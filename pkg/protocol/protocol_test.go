@@ -59,6 +59,13 @@ func TestNewTurnIDIsDistinct(t *testing.T) {
 }
 
 func TestFormatBootstrapPrompt(t *testing.T) {
+	t.Run("only the final answer uses the envelope", func(t *testing.T) {
+		prompt := FormatBootstrapPrompt("gemini", "codex", "/test/dir", "a1b2", true)
+		if !strings.Contains(prompt, "only for your final answer") || !strings.Contains(prompt, "never include protocol markers") {
+			t.Error("expected final-only framing instructions for progress updates")
+		}
+	})
+
 	t.Run("read only true", func(t *testing.T) {
 		prompt := FormatBootstrapPrompt("gemini", "muse", "/test/dir", "a1b2", true)
 		if !strings.Contains(prompt, "READ-ONLY permissions") {

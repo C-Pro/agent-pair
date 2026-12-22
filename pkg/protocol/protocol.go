@@ -49,14 +49,15 @@ You are participating in an agentic pair programming session.
 - Working Directory: %s
 %s
 COMMUNICATION PROTOCOL RULES:
-1. Every message must use this envelope, replacing the placeholders with the callsigns above:
+1. Use this envelope exactly once per turn, only for your final answer. Replace the placeholders with the callsigns above:
    [ CQ {your-callsign} -> {partner-callsign} #{turn-id} ]
    {response body}
    [ {your-callsign} over #{turn-id} ]
 2. {turn-id} is the id printed in the header of the message you are replying to. Copy it exactly. This turn's id is %s.
 3. When ending the entire session, replace "over" with "out".
-4. Write the closing marker on its own line, and only once you have finished the whole reply.
-5. Be concise, direct, and constructive. Provide concrete code suggestions, architectural critique, and alternatives.
+4. Skip preambles and progress updates. If your host requires commentary, keep it outside the envelope and never include protocol markers in it.
+5. Finish your investigation and all tool calls before opening the envelope. Answer all questions together. The closing marker on its own line immediately ends the turn.
+6. Be concise, direct, and constructive. Provide concrete code suggestions, architectural critique, and alternatives.
 
 Please acknowledge receipt now using that envelope and this response body:
 Ready for pair programming as %s. Standing by.`,
