@@ -93,6 +93,12 @@ func TestFormatBootstrapPrompt(t *testing.T) {
 		if strings.Contains(prompt, "READ-ONLY permissions") {
 			t.Errorf("did not expect read-only warning when readOnly is false")
 		}
+		if !strings.Contains(prompt, "WRITE-ENABLED permissions with auto-approval") {
+			t.Errorf("expected write-enabled instructions when readOnly is false, got %q", prompt)
+		}
+		if !strings.Contains(prompt, "Coordinate file ownership") {
+			t.Errorf("expected file ownership coordination guidance when readOnly is false")
+		}
 	})
 }
 

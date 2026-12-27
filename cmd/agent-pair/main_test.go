@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"flag"
 	"io"
 	"os"
 	"os/exec"
@@ -47,6 +48,7 @@ buf="$state_dir/tmux-buffer"
 transcript="$state_dir/tmux-transcript"
 case "$cmd" in
   split-window)
+    printf '%s\n' "$*" > "$state_dir/tmux-split-args"
     echo "%42"
     ;;
   display-message)
@@ -69,12 +71,18 @@ case "$cmd" in
     if [ -f "$buf" ]; then cat "$buf" >> "$transcript"; fi
     ;;
   send-keys)
-    # Enter submits: the follower answers, quoting the turn id it was given.
-    id=$(sed -n 's/.*\[ CQ [^ ]* -> [^ ]* #\([0-9a-zA-Z]*\) \].*/\1/p' "$buf" | head -n1)
+    # Enter submits: the follower answers, quoting the turn id and callsigns it was given.
+    if [ "$AGENT_PAIR_MOCK_SKIP_ACK" = "1" ]; then exit 0; fi
+    header=$(grep -m1 '\[ CQ ' "$buf" || true)
+    id=$(printf '%s\n' "$header" | sed -n 's/.*#\([0-9a-zA-Z]*\) \].*/\1/p')
+    leader=$(printf '%s\n' "$header" | sed -n 's/.*\[ CQ \([^ ]*\) -> \([^ ]*\).*/\1/p')
+    follower=$(printf '%s\n' "$header" | sed -n 's/.*\[ CQ \([^ ]*\) -> \([^ ]*\).*/\2/p')
+    [ -n "$leader" ] || leader="gemini"
+    [ -n "$follower" ] || follower="muse"
     if [ -n "$id" ]; then
-      printf '[ CQ muse -> gemini #%s ]\nresponse\n[ muse over #%s ]\n' "$id" "$id" >> "$transcript"
+      printf '[ CQ %s -> %s #%s ]\nresponse\n[ %s over #%s ]\n' "$follower" "$leader" "$id" "$follower" "$id" >> "$transcript"
     else
-      printf '[ CQ muse -> gemini ]\nresponse\n[ muse over ]\n' >> "$transcript"
+      printf '[ CQ %s -> %s ]\nresponse\n[ %s over ]\n' "$follower" "$leader" "$follower" >> "$transcript"
     fi
     ;;
   kill-pane)
@@ -90,6 +98,10 @@ esac
 	}
 
 	opencodeScript := `#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "-m --agent --auto --pure"
+  exit 0
+fi
 if [ "$1" = "models" ]; then
   echo "opencode/mock-model-1"
   echo "opencode/mock-model-2"
@@ -114,6 +126,14 @@ exit 0
 	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatalf("failed to write mock codex: %v", err)
 	}
+	codexCacheDir := filepath.Join(tempDir, ".codex")
+	if err := os.MkdirAll(codexCacheDir, 0755); err != nil {
+		t.Fatalf("failed to create mock .codex dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(codexCacheDir, "models_cache.json"), []byte(`{"models":[{"slug":"gpt-6-astra","visibility":"list"}]}`), 0644); err != nil {
+		t.Fatalf("failed to write mock codex models_cache.json: %v", err)
+	}
+	t.Setenv("CODEX_HOME", codexCacheDir)
 
 	// The claude adapter reads model aliases and hardening-flag support out of
 	// the CLI's own --help, so the mock answers --help the way the real one does.
@@ -141,9 +161,56 @@ exit 0
 
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TMUX", "/tmp/tmux-mock/default,1,0")
+	// Pin a leader pane id so session scoping does not change when a test calls
+	// os.Chdir (CI runners have no TMUX_PANE set).
+	t.Setenv("TMUX_PANE", "%1")
 	t.Setenv("AGENT_PAIR_MOCK_SEND_FAIL", "0")
+	t.Setenv("AGENT_PAIR_MOCK_SKIP_ACK", "0")
 	t.Setenv("AGENT_PAIR_LEADER", "agy")
 	return tempDir
+}
+
+func TestResolveReadOnly(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		wantRO      bool
+		wantErrPart string
+	}{
+		{name: "defaults to read-only", args: nil, wantRO: true},
+		{name: "explicit --write", args: []string{"--write"}, wantRO: false},
+		{name: "explicit --write=false", args: []string{"--write=false"}, wantRO: true},
+		{name: "explicit --read-only=false", args: []string{"--read-only=false"}, wantRO: false},
+		{name: "matching --read-only=false --write", args: []string{"--read-only=false", "--write"}, wantRO: false},
+		{name: "matching --read-only=true --write=false", args: []string{"--read-only=true", "--write=false"}, wantRO: true},
+		{name: "conflicting --read-only --write", args: []string{"--read-only", "--write"}, wantErrPart: "conflicting flags"},
+		{name: "conflicting --write --read-only", args: []string{"--write", "--read-only"}, wantErrPart: "conflicting flags"},
+		{name: "conflicting --read-only=false --write=false", args: []string{"--read-only=false", "--write=false"}, wantErrPart: "conflicting flags"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("start", flag.ContinueOnError)
+			readOnly := fs.Bool("read-only", true, "")
+			writeMode := fs.Bool("write", false, "")
+			if err := fs.Parse(tt.args); err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			got, err := resolveReadOnly(fs, *readOnly, *writeMode)
+			if tt.wantErrPart != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErrPart) {
+					t.Fatalf("got err %v, want error containing %q", err, tt.wantErrPart)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.wantRO {
+				t.Errorf("resolveReadOnly() = %v, want %v", got, tt.wantRO)
+			}
+		})
+	}
 }
 
 func TestReadMessageFromArgsOrStdin(t *testing.T) {
@@ -289,7 +356,7 @@ func TestRunModels(t *testing.T) {
 	}
 
 	// Explicit agents
-	for _, name := range []string{"claude", "opencode"} {
+	for _, name := range []string{"claude", "opencode", "codex", "agy"} {
 		t.Run(name, func(t *testing.T) {
 			if err := runModels([]string{name}); err != nil {
 				t.Fatalf("runModels(%s) failed: %v", name, err)
@@ -623,14 +690,116 @@ func TestRunStart(t *testing.T) {
 			t.Errorf("expected 'an active session already exists' error, got %v", err2)
 		}
 
-		// Existing session WITH --force should succeed
-		err3 := runStart([]string{"-mux", "tmux", "-force", "-timeout", "5", "-no-bootstrap",
-			"-follower", "opencode", "-model", "opencode/mock-model-1"})
+		// Existing session WITH --force and --write (and relative --cwd) should succeed,
+		// normalize Cwd to an absolute path, and transmit the writable bootstrap prompt.
+		relSubdir := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "subproject")
+		if err := os.MkdirAll(relSubdir, 0755); err != nil {
+			t.Fatalf("failed to create subdir: %v", err)
+		}
+		origWd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(os.Getenv("XDG_CACHE_HOME")); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWd) }()
+
+		err3 := runStart([]string{"-mux", "tmux", "-force", "-timeout", "5",
+			"-follower", "opencode", "-model", "opencode/mock-model-1", "-write", "-cwd", "subproject"})
 		if err3 != nil {
-			t.Errorf("expected --force to succeed, got %v", err3)
+			t.Errorf("expected --force with --write to succeed, got %v", err3)
 		}
 		if _, err := os.Stat(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tmux-killed")); err != nil {
 			t.Errorf("expected --force to close the previous pane: %v", err)
+		}
+		writableSess, err := session.Load()
+		if err != nil {
+			t.Fatalf("failed to load writable session: %v", err)
+		}
+		if writableSess.ReadOnly {
+			t.Errorf("expected ReadOnly=false when started with --write")
+		}
+		if !filepath.IsAbs(writableSess.Cwd) || writableSess.Cwd != relSubdir {
+			t.Errorf("expected normalized absolute Cwd %q, got %q", relSubdir, writableSess.Cwd)
+		}
+		transcriptBytes, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tmux-transcript"))
+		if err != nil {
+			t.Fatalf("failed to read tmux transcript: %v", err)
+		}
+		if !strings.Contains(string(transcriptBytes), "WRITE-ENABLED permissions with auto-approval") {
+			t.Errorf("expected writable bootstrap prompt in transcript, got:\n%s", string(transcriptBytes))
+		}
+		if writableSess.ResponseBaseline < 1 {
+			t.Errorf("expected ResponseBaseline >= 1 after writable ACK, got %d", writableSess.ResponseBaseline)
+		}
+		splitArgsBytes, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tmux-split-args"))
+		if err != nil {
+			t.Fatalf("failed to read tmux split args: %v", err)
+		}
+		splitArgs := string(splitArgsBytes)
+		if !strings.Contains(splitArgs, "-c "+relSubdir) || !strings.Contains(splitArgs, "--auto") {
+			t.Errorf("expected split-window to pass absolute cwd %q and --auto, got: %q", relSubdir, splitArgs)
+		}
+
+		// Invalid --cwd (missing path or regular file) with --force must fail
+		// before killing the existing session pane.
+		killRecord := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tmux-killed")
+		_ = os.Remove(killRecord)
+		missingErr := runStart([]string{"-mux", "tmux", "-force", "-follower", "opencode",
+			"-model", "opencode/mock-model-1", "-cwd", "does-not-exist"})
+		if missingErr == nil || !strings.Contains(missingErr.Error(), "invalid --cwd") {
+			t.Errorf("expected invalid --cwd error for missing dir, got %v", missingErr)
+		}
+		if _, err := os.Stat(killRecord); err == nil {
+			t.Errorf("expected --force with missing --cwd not to kill the existing pane")
+		}
+
+		regularFile := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "not-a-dir.txt")
+		if err := os.WriteFile(regularFile, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		fileErr := runStart([]string{"-mux", "tmux", "-force", "-follower", "opencode",
+			"-model", "opencode/mock-model-1", "-cwd", regularFile})
+		if fileErr == nil || !strings.Contains(fileErr.Error(), "not a directory") {
+			t.Errorf("expected not a directory error for file --cwd, got %v", fileErr)
+		}
+		if _, err := os.Stat(killRecord); err == nil {
+			t.Errorf("expected --force with file --cwd not to kill the existing pane")
+		}
+	})
+
+	t.Run("rejects spaced boolean args and trailing positionals", func(t *testing.T) {
+		killRecord := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tmux-killed")
+		_ = os.Remove(killRecord)
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "spaced --write false", args: []string{"-mux", "tmux", "-force", "--write", "false", "--read-only"}},
+			{name: "trailing positional", args: []string{"-mux", "tmux", "-force", "extra-arg"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := runStart(tc.args)
+				if err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") || !strings.Contains(err.Error(), "=") {
+					t.Fatalf("got err %v, want positional-arg error explaining '=' syntax", err)
+				}
+				if _, statErr := os.Stat(killRecord); statErr == nil {
+					t.Errorf("expected rejected args not to kill the existing pane")
+				}
+			})
+		}
+	})
+
+	t.Run("write-mode startup fails when ACK is missing", func(t *testing.T) {
+		t.Setenv("AGENT_PAIR_MOCK_SKIP_ACK", "1")
+		err := runStart([]string{"-mux", "tmux", "-force", "-leader", "agy", "-follower", "opencode",
+			"-model", "opencode/mock-model-1", "-write", "-timeout", "2"})
+		if err == nil || !strings.Contains(err.Error(), "did not acknowledge") {
+			t.Fatalf("expected missing ACK error in write mode, got %v", err)
+		}
+		if session.Exists() {
+			t.Fatal("missing write-mode ACK left session metadata behind")
 		}
 	})
 

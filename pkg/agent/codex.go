@@ -1,10 +1,15 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/cpro/agent-pair/pkg/protocol"
 )
@@ -47,14 +52,28 @@ func (c *CodexAgent) BuildLaunchCommand(opts LaunchOptions) ([]string, map[strin
 		} else {
 			cmd = append(cmd, "-a", "on-request")
 		}
-		if opts.Cwd != "" {
-			// Pin the sandbox root instead of inheriting whatever directory
-			// the pane happens to start in.
-			cmd = append(cmd, "-C", opts.Cwd)
-		}
+	} else {
+		cmd = append(cmd, "-s", "workspace-write", "-a", "never")
 	}
 
-	return cmd, nil, nil
+	if opts.Cwd != "" {
+		// Pin the sandbox root instead of inheriting whatever directory
+		// the pane happens to start in.
+		cmd = append(cmd, "-C", opts.Cwd)
+	}
+
+	var env map[string]string
+	if dir := os.Getenv("CODEX_HOME"); dir != "" {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("could not resolve CODEX_HOME %q: %w", dir, err)
+		}
+		// Keep the follower on the same CODEX_HOME as ListModels(), even when
+		// the multiplexer server has a different environment or working dir.
+		env = map[string]string{"CODEX_HOME": absDir}
+	}
+
+	return cmd, env, nil
 }
 
 func (c *CodexAgent) IsReady(screenOutput string) bool {
@@ -120,9 +139,73 @@ func (c *CodexAgent) StopCommand() string {
 	return "exit"
 }
 
-// ListModels reports the models the installed Codex CLI knows about. Codex has
-// no listing subcommand, so this falls back to the model ids its own --help
-// documents rather than a hardcoded snapshot that goes stale.
+type codexModelsCache struct {
+	Models []struct {
+		Slug       string `json:"slug"`
+		Visibility string `json:"visibility"`
+	} `json:"models"`
+}
+
+func codexHomeDir() (string, error) {
+	if dir := os.Getenv("CODEX_HOME"); dir != "" {
+		return dir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", fmt.Errorf("could not resolve home directory for Codex model cache: %w", err)
+	}
+	return filepath.Join(home, ".codex"), nil
+}
+
+// ListModels reports the models cached by the local Codex CLI installation in
+// ${CODEX_HOME:-~/.codex}/models_cache.json. Cached slugs are discovery hints
+// only and do not guarantee that the current account is entitled to use them.
 func (c *CodexAgent) ListModels() ([]string, error) {
-	return nil, fmt.Errorf("codex does not expose a model list; pass --model with a model id your Codex account is entitled to (see `codex --help` and your provider config)")
+	codexDir, err := codexHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	cachePath := filepath.Join(codexDir, "models_cache.json")
+	data, err := os.ReadFile(cachePath)
+	if err != nil {
+		return nil, fmt.Errorf("could not read codex model cache at %s (%v); launch codex once to populate it or pass --model explicitly", cachePath, err)
+	}
+
+	var cache codexModelsCache
+	if err := json.Unmarshal(data, &cache); err != nil {
+		return nil, fmt.Errorf("could not parse codex model cache at %s: %w", cachePath, err)
+	}
+
+	seen := make(map[string]bool)
+	var models []string
+	for _, m := range cache.Models {
+		if hasControlChar(m.Slug) {
+			continue
+		}
+		slug := strings.TrimSpace(m.Slug)
+		if slug == "" {
+			continue
+		}
+		if m.Visibility != "" && m.Visibility != "list" {
+			continue
+		}
+		if !seen[slug] {
+			seen[slug] = true
+			models = append(models, slug)
+		}
+	}
+	sort.Strings(models)
+	if len(models) == 0 {
+		return nil, fmt.Errorf("no listable models found in codex model cache at %s", cachePath)
+	}
+	return models, nil
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }

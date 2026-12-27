@@ -51,7 +51,21 @@ func (a *AgyAgent) BuildLaunchCommand(opts LaunchOptions) ([]string, map[string]
 	}
 
 	if opts.ReadOnly {
-		cmd = append(cmd, "--mode", "plan", "--sandbox")
+		if !supportsFlag("agy", "--mode") {
+			return nil, nil, fmt.Errorf("installed agy binary does not support --mode plan for read-only mode; upgrade agy")
+		}
+		cmd = append(cmd, "--mode", "plan")
+		if supportsFlag("agy", "--sandbox") {
+			cmd = append(cmd, "--sandbox")
+		}
+	} else {
+		if !supportsFlag("agy", "--mode") || !supportsFlag("agy", "--dangerously-skip-permissions") {
+			return nil, nil, fmt.Errorf("installed agy binary does not support --mode accept-edits and --dangerously-skip-permissions for write-enabled mode; upgrade agy or use read-only mode")
+		}
+		cmd = append(cmd, "--mode", "accept-edits", "--dangerously-skip-permissions")
+		if supportsFlag("agy", "--sandbox") {
+			cmd = append(cmd, "--sandbox")
+		}
 	}
 	if opts.Cwd != "" && supportsFlag("agy", "--cwd") {
 		cmd = append(cmd, "--cwd", opts.Cwd)
@@ -62,8 +76,21 @@ func (a *AgyAgent) BuildLaunchCommand(opts LaunchOptions) ([]string, map[string]
 
 func (a *AgyAgent) IsReady(screenOutput string) bool {
 	clean := protocol.CleanTUIArtifacts(screenOutput)
-	return strings.Contains(clean, "Antigravity") ||
-		strings.Contains(clean, "Type a message")
+	if !strings.Contains(clean, "Antigravity") &&
+		!strings.Contains(clean, "Type a message") {
+		return false
+	}
+
+	dialogPhrases := []string{
+		"Do you trust the contents of this directory?",
+		"Trust this folder?",
+		"Allow once",
+		"Press enter to confirm",
+	}
+	if isBlockedByDialog(clean, dialogPhrases, []string{"Type a message"}) {
+		return false
+	}
+	return true
 }
 
 func (a *AgyAgent) IsTurnFinished(screenOutput string, callsign string, turnID string) bool {

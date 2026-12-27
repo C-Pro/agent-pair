@@ -24,8 +24,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Agent Pair",
-    "shortDescription": "Pair with a read-only coding agent.",
-    "longDescription": "Launch a read-only peer in a multiplexer pane for real-time pair programming.",
+    "shortDescription": "Pair with a peer coding agent (read-only by default).",
+    "longDescription": "Launch a peer coding agent in a multiplexer pane for real-time pair programming (read-only by default, or optionally write-enabled with --write).",
     "developerName": "cpro",
     "category": "Productivity",
     "capabilities": [
