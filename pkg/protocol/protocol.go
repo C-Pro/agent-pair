@@ -49,14 +49,15 @@ You are participating in an agentic pair programming session.
 - Working Directory: %s
 %s
 COMMUNICATION PROTOCOL RULES:
-1. Every message must use this envelope, replacing the placeholders with the callsigns above:
+1. Use this envelope exactly once per turn, only for your final answer. Replace the placeholders with the callsigns above:
    [ CQ {your-callsign} -> {partner-callsign} #{turn-id} ]
    {response body}
    [ {your-callsign} over #{turn-id} ]
 2. {turn-id} is the id printed in the header of the message you are replying to. Copy it exactly. This turn's id is %s.
 3. When ending the entire session, replace "over" with "out".
-4. Write the closing marker on its own line, and only once you have finished the whole reply.
-5. Be concise, direct, and constructive. Provide concrete code suggestions, architectural critique, and alternatives.
+4. Skip preambles and progress updates. If your host requires commentary, keep it outside the envelope and never include protocol markers in it.
+5. Finish your investigation and all tool calls before opening the envelope. Answer all questions together. The closing marker on its own line immediately ends the turn.
+6. Be concise, direct, and constructive. Provide concrete code suggestions, architectural critique, and alternatives.
 
 Please acknowledge receipt now using that envelope and this response body:
 Ready for pair programming as %s. Standing by.`,
@@ -177,14 +178,30 @@ func ExtractLatestTurn(screen, sender, recipient, turnID string) (string, bool) 
 
 	// 1. Strict: [ CQ <sender> -> <recipient> #id ] ... [ <sender> over #id ]
 	strictRe := regexp.MustCompile(fmt.Sprintf(`(?s)\[\s*CQ\s+%s\s*->\s*%s%s\s*\]\s*(.*?)\s*\[\s*%s\s+(?:over|out)%s\s*\]`, qs, qr, id, qs, id))
-	if matches := strictRe.FindAllStringSubmatch(cleaned, -1); len(matches) > 0 {
-		return strings.TrimSpace(matches[len(matches)-1][1]), true
-	}
+	strictMatches := strictRe.FindAllStringSubmatchIndex(cleaned, -1)
 
 	// 2. Relaxed, for TUIs that strip the brackets out of the envelope.
-	relaxedRe := regexp.MustCompile(fmt.Sprintf(`(?si)(?:\[\s*)?CQ\s+%s\s*->\s*%s%s(?:\s*\])?\s*(.*?)\s*(?:\[\s*)?%s\s+(?:over|out)%s(?:\s*\])?`, qs, qr, id, qs, id))
-	if matches := relaxedRe.FindAllStringSubmatch(cleaned, -1); len(matches) > 0 {
-		return strings.TrimSpace(matches[len(matches)-1][1]), true
+	// Require the closer to be bracketed or alone on its line (matching
+	// turnEndPattern) so trailing prose cannot override an earlier reply, and
+	// pick whichever envelope ends later so a strict preamble never hides a
+	// relaxed final answer.
+	relaxedRe := regexp.MustCompile(fmt.Sprintf(
+		`(?sim)(?:\[\s*)?CQ\s+%s\s*->\s*%s%s(?:\s*\])?\s*(.*?)\s*(?:\[\s*%s\s+(?:over|out)%s\s*\]|^\s*%s\s+(?:over|out)%s\s*$)`,
+		qs, qr, id, qs, id, qs, id,
+	))
+	relaxedMatches := relaxedRe.FindAllStringSubmatchIndex(cleaned, -1)
+
+	var best []int
+	if len(strictMatches) > 0 {
+		best = strictMatches[len(strictMatches)-1]
+	}
+	if len(relaxedMatches) > 0 {
+		if rm := relaxedMatches[len(relaxedMatches)-1]; best == nil || rm[1] > best[1] {
+			best = rm
+		}
+	}
+	if best != nil {
+		return strings.TrimSpace(cleaned[best[2]:best[3]]), true
 	}
 
 	// 3. Fallback: the text preceding the sender's closing marker.
@@ -209,6 +226,18 @@ func ExtractLatestTurn(screen, sender, recipient, turnID string) (string, bool) 
 // turnID may be empty, which matches a marker carrying any id or none.
 func HasTurnFinished(screen, sender, turnID string) bool {
 	return turnEndPattern(sender, turnID).MatchString(StripANSI(screen))
+}
+
+// HasTurnFinishedAfter reports whether cleanScreen contains a closing marker
+// from sender starting at or after offset. Matching against the full string
+// preserves real line boundaries so text on the same line after offset cannot
+// trigger the unbracketed line-anchored marker pattern.
+func HasTurnFinishedAfter(cleanScreen, sender, turnID string, offset int) bool {
+	if offset < 0 {
+		offset = 0
+	}
+	matches := turnEndPattern(sender, turnID).FindAllStringIndex(cleanScreen, -1)
+	return len(matches) > 0 && matches[len(matches)-1][0] >= offset
 }
 
 // CountTurnEndMarkers returns the number of completed response markers from a

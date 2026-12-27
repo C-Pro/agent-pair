@@ -59,6 +59,13 @@ func TestNewTurnIDIsDistinct(t *testing.T) {
 }
 
 func TestFormatBootstrapPrompt(t *testing.T) {
+	t.Run("only the final answer uses the envelope", func(t *testing.T) {
+		prompt := FormatBootstrapPrompt("gemini", "codex", "/test/dir", "a1b2", true)
+		if !strings.Contains(prompt, "only for your final answer") || !strings.Contains(prompt, "never include protocol markers") {
+			t.Error("expected final-only framing instructions for progress updates")
+		}
+	})
+
 	t.Run("read only true", func(t *testing.T) {
 		prompt := FormatBootstrapPrompt("gemini", "muse", "/test/dir", "a1b2", true)
 		if !strings.Contains(prompt, "READ-ONLY permissions") {
@@ -178,6 +185,41 @@ Here is the actual answer
 		}
 	})
 
+	t.Run("relaxed final reply after strict preamble", func(t *testing.T) {
+		screen := `
+[ gemini over #d554 ]
+[ CQ muse -> gemini #d554 ]
+Checking export.go now.
+[ muse over #d554 ]
+CQ muse -> gemini #d554
+Export reads from a snapshot.
+muse over #d554
+`
+		body, found := ExtractLatestTurn(screen, "muse", "gemini", "d554")
+		if !found {
+			t.Fatalf("expected to find turn")
+		}
+		if body != "Export reads from a snapshot." {
+			t.Fatalf("got %q, want the relaxed final reply rather than the strict preamble", body)
+		}
+	})
+
+	t.Run("strict reply not overridden by trailing prose", func(t *testing.T) {
+		screen := `
+[ CQ muse -> gemini #d554 ]
+Use a snapshot read.
+[ muse over #d554 ]
+Note: CQ muse -> gemini prefers muse over codex here.
+`
+		body, found := ExtractLatestTurn(screen, "muse", "gemini", "d554")
+		if !found {
+			t.Fatalf("expected to find turn")
+		}
+		if body != "Use a snapshot read." {
+			t.Fatalf("got %q, want the strict reply", body)
+		}
+	})
+
 	t.Run("no turn found", func(t *testing.T) {
 		screen := "Just random logs without any turn markers"
 		body, found := ExtractLatestTurn(screen, "muse", "gemini", "")
@@ -260,6 +302,32 @@ func TestHasTurnFinished(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHasTurnFinishedAfter(t *testing.T) {
+	t.Run("ignores marker before offset", func(t *testing.T) {
+		screen := "[ muse over #a1b2 ]\nWorking (9s • esc to interrupt)\n"
+		offset := strings.Index(screen, "interrupt") + len("interrupt")
+		if HasTurnFinishedAfter(screen, "muse", "", offset) {
+			t.Error("expected marker before offset to be ignored")
+		}
+	})
+
+	t.Run("accepts marker after offset", func(t *testing.T) {
+		screen := "Working (9s • esc to interrupt)\nmuse over #a1b2\n"
+		offset := strings.Index(screen, "interrupt") + len("interrupt")
+		if !HasTurnFinishedAfter(screen, "muse", "a1b2", offset) {
+			t.Error("expected unbracketed marker on line after offset to match")
+		}
+	})
+
+	t.Run("preserves line boundaries at mid-line offset", func(t *testing.T) {
+		screen := "Press esc to interrupt muse over"
+		offset := strings.Index(screen, "interrupt") + len("interrupt")
+		if HasTurnFinishedAfter(screen, "muse", "", offset) {
+			t.Error("expected mid-line text after offset not to trigger unbracketed line-anchored marker")
+		}
+	})
 }
 
 func TestCountTurnEndMarkers(t *testing.T) {
