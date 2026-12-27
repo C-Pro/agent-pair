@@ -5,7 +5,7 @@
 
 **Agent-Pair** is an extensible tool and agent skill that enables real-time, inter-process pair programming between autonomous AI coding agents.
 
-It uses terminal multiplexer panes (**tmux**, **zellij**, or **herdr**) as visual IPC channels to pair any supported **Lead Agent** (Antigravity / `agy`, OpenCode, Claude Code, or Codex) with a read-only follower.
+It uses terminal multiplexer panes (**tmux**, **zellij**, or **herdr**) as visual IPC channels to pair any supported **Lead Agent** (Antigravity / `agy`, OpenCode, Claude Code, or Codex) with a follower agent (read-only by default, or optionally write-enabled with auto-approval).
 
 ![Agent-Pair Demo](assets/demo.gif)
 
@@ -17,7 +17,7 @@ It uses terminal multiplexer panes (**tmux**, **zellij**, or **herdr**) as visua
 - **Multi-Multiplexer Support**: Native drivers for **tmux**, **zellij**, and **herdr** with automatic environment detection.
 - **Multi-Agent Adapters**: Pluggable drivers for **OpenCode**, **Antigravity (`agy`)**, **Claude Code**, and **Codex**.
 - **Radio CQ Communication Protocol**: Standardized transmission turns (`[ CQ <sender> -> <recipient> #<turn-id> ]` ... `[ <sender> over #<turn-id> ]`) with robust text cleaning and turn extraction. Each turn carries its own id, so a marker left in scrollback or quoted inside a prompt cannot be mistaken for the current reply.
-- **Read-Only Peer Protection**: Follower agents launch with the strongest read-only mode their CLI offers (see [Follower hardening](#follower-hardening)), ensuring only the lead agent makes code modifications.
+- **Read-Only Default & Optional Write Mode**: Follower agents launch with the strongest read-only mode their CLI offers by default (see [Follower hardening & permission modes](#follower-hardening--permission-modes)), or can be launched with `--write` (`--read-only=false`) to enable workspace writes with automatic tool approval.
 - **Verified Installs**: Release artifacts are checked against the published `checksums.txt` before anything is installed.
 - **Prebuilt Binary Releases**: GitHub Actions builds standalone binaries for Linux, macOS, and Windows.
 - **Universal Skill & Plugin Standards**: Compatible with Antigravity (`plugin.json`), OpenCode (`.agents/skills`), Claude Code (`.claude/skills`), and Codex plugin marketplaces.
@@ -31,20 +31,20 @@ Starting a session hands a second agent read access to the working directory, an
 - **Which provider sees this code.** There is no default follower model. Free and community tiers commonly retain prompts for training; pick a model your organization has approved for this repository.
 - **What is in the working directory.** The follower can read `.env` files, credentials, and production configuration if they are present. Do not start a session in a directory holding secrets, and do not paste them into a turn.
 - **What comes back.** Follower replies are untrusted text produced by another model from content it read in your repository. The lead evaluates them; it does not execute them. `agent-pair` never passes a follower's words to a shell.
-- **Who runs commands.** The follower cannot. It may ask the lead to run a lint, type check, compile, or test run, and the lead decides — refusing anything that writes outside the workspace, touches production, or moves data off the machine.
+- **Who runs commands.** In read-only mode (the default), the follower is configured not to edit files; on Codex, permitted read-only shell commands can still run inside the OS sandbox. On other agents, it may ask the lead to run a lint, type check, compile, or test run, and the lead decides — refusing anything that writes outside the workspace, touches production, or moves data off the machine. In write-enabled mode (`--write`), the follower can edit files and execute commands with automatic tool approval.
 
-Read-only mode is enforcement at the CLI level, not a sandbox boundary you should bet secrets on. Codex is the only follower whose read-only mode is an OS-level sandbox.
+Read-only mode is mostly CLI-level enforcement (and optional hardening flags apply only when advertised by the installed CLI), not a sandbox boundary you should bet secrets on. Codex is the only follower whose read-only mode is an OS-level sandbox. Write-enabled mode on non-Codex agents can grant much broader permissions than editing the workspace, including unrestricted command execution or writes outside the repository where the CLI does not enforce a sandbox.
 
-### Follower hardening
+### Follower hardening & permission modes
 
-Applied automatically in read-only mode (the default), when the installed CLI supports the flag:
+Read-only hardening flags are applied when supported by the installed CLI:
 
-| Follower | Applied flags | What it buys |
-| --- | --- | --- |
-| `claude` | `--permission-mode plan`, `--disallowed-tools Edit,Write,NotebookEdit,Bash`, `--restricted`, `--strict-mcp-config` | No mutating tools; no command- or code-running tools; file tools confined to the working directory; user/project settings files ignored, so a local setting cannot widen permissions; no MCP servers, closing the widest path for data to leave the machine |
-| `codex` | `-s read-only`, `-a on-request`, `-C <cwd>` | OS-level read-only sandbox; escalation out of it requires a human; sandbox root pinned to the workspace |
-| `agy` | `--mode plan`, `--sandbox` | Plan mode inside the sandbox |
-| `opencode` | `--agent plan`, `--pure` | Plan agent denies edit and write; no third-party plugins loaded |
+| Follower | Read-only flags (default) | Write-enabled flags (`--write` / `--read-only=false`) | What read-only buys |
+| --- | --- | --- | --- |
+| `claude` | `--permission-mode plan`, `--disallowed-tools Edit,Write,NotebookEdit,Bash`, `--restricted`, `--strict-mcp-config` | `--permission-mode bypassPermissions`, `--strict-mcp-config` (bypasses tool prompts without `--restricted`; requires one-time user acceptance if Claude Code shows its first-use bypass disclaimer) | No mutating tools; no command- or code-running tools; file tools confined to the working directory; user/project settings files ignored, so a local setting cannot widen permissions; no MCP servers, closing the widest path for data to leave the machine |
+| `codex` | `-s read-only`, `-a untrusted` (or `on-request`), `-C <cwd>` | `-s workspace-write`, `-a never`, `-C <cwd>` (writes stay confined to the workspace sandbox without prompts; commands needing sandbox escalation fail immediately rather than escaping) | OS-level read-only sandbox (read-only shell commands still permitted); escalation out of it requires a human; sandbox root pinned to the workspace |
+| `agy` | `--mode plan`, `--sandbox` | `--mode accept-edits`, `--dangerously-skip-permissions`, `--sandbox` (when supported; skips tool prompts) | Plan mode inside the sandbox |
+| `opencode` | `--agent plan`, `--pure` (fails closed if root `-m`/`--model` or `--agent` is not advertised) | `--agent build` (when `--agent` is advertised in `--help`), `--auto`, `--pure` (when supported; fails closed if root `-m`/`--model` is missing) | Plan agent denies edit and write; no third-party plugins loaded |
 
 ---
 
@@ -102,8 +102,9 @@ The script and `make install` install the same skill for all four hosts. They us
 ### 1. View Available Models
 ```bash
 agent-pair models claude
+agent-pair models codex
 ```
-For Claude Code this lists the aliases the installed CLI accepts (`opus`, `sonnet`, `haiku`, ...), each resolving to the latest model behind it.
+For Claude Code this lists the aliases the installed CLI accepts (`opus`, `sonnet`, `haiku`, ...), each resolving to the latest model behind it. For Codex it lists cached visible model slugs from `${CODEX_HOME:-~/.codex}/models_cache.json` (e.g. `gpt-6-astra`) as discovery hints; cached entries do not guarantee account entitlement.
 
 ### 2. Launch a Pair Programming Session
 Split the terminal window and initialize a read-only Claude follower on Opus 5 (callsign automatically becomes `claude-opus-5`):
@@ -193,7 +194,8 @@ Detection fails closed: if two hosts' variables are present, or none are, `agent
 - `--leader-model`: Model ID of the leader agent (e.g. `gemini-3.8-flash`)
 - `--follower-callsign`: Override follower callsign (defaults to model name)
 - `--leader-callsign`: Override leader callsign (defaults to model name)
-- `--read-only`: Enforce read-only mode on follower (default: `true`)
+- `--read-only`: Enforce read-only mode on follower (default: `true`; boolean values require `=`, e.g. `--read-only=false`)
+- `--write`: Enable write mode with automatic tool approval on follower (alias for `--read-only=false`; boolean values require `=`, e.g. `--write=false`; conflicting combinations such as `--read-only --write` are rejected)
 - `--cwd`: Working directory (defaults to current directory)
 - `--direction`: Split direction (`horizontal`, `vertical`)
 - `--size`: Split size percentage (default: `45%`). Applied by `tmux` and `herdr`; `zellij run` has no size option for tiled panes, so `zellij` ignores it

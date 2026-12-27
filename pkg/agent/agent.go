@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -31,9 +32,10 @@ type AgentAdapter interface {
 
 var registry = make(map[string]AgentAdapter)
 
-// supportsFlag reports whether a CLI advertises a flag in its --help output.
-// Hardening flags are added only when the installed binary understands them, so
-// an older agent still launches instead of failing on an unknown flag.
+// supportsFlag reports whether a CLI advertises flag as a complete option token
+// in its --help output. Hardening flags are added only when the installed binary
+// understands them, so an older agent still launches instead of failing on an
+// unknown flag.
 func supportsFlag(bin, flag string) bool {
 	helpCacheMu.Lock()
 	help, ok := helpCache[bin]
@@ -48,7 +50,39 @@ func supportsFlag(bin, flag string) bool {
 		helpCache[bin] = help
 	}
 	helpCacheMu.Unlock()
-	return strings.Contains(help, flag)
+	return hasFlagInHelp(help, flag)
+}
+
+// hasFlagInHelp reports whether help text contains flag as a standalone option
+// token (so "--auto" does not match "--auto-approve" or "--autocompact").
+func hasFlagInHelp(help, flag string) bool {
+	if flag == "" || help == "" {
+		return false
+	}
+	re := regexp.MustCompile(`(?:^|[\s,\[(|=])` + regexp.QuoteMeta(flag) + `(?:$|[\s,\]\)|=])`)
+	return re.MatchString(help)
+}
+
+// isBlockedByDialog returns true when any phrase matches in screen (ignoring
+// line-wrap whitespace differences) without a later match of any prompt marker.
+func isBlockedByDialog(screen string, dialogPhrases, readyPrompts []string) bool {
+	collapsed := strings.Join(strings.Fields(screen), " ")
+	lastDialogIdx := -1
+	for _, phrase := range dialogPhrases {
+		if idx := strings.LastIndex(collapsed, phrase); idx > lastDialogIdx {
+			lastDialogIdx = idx
+		}
+	}
+	if lastDialogIdx == -1 {
+		return false
+	}
+	lastPromptIdx := -1
+	for _, prompt := range readyPrompts {
+		if idx := strings.LastIndex(collapsed, prompt); idx > lastPromptIdx {
+			lastPromptIdx = idx
+		}
+	}
+	return lastPromptIdx <= lastDialogIdx
 }
 
 var (

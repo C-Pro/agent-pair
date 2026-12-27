@@ -2,6 +2,7 @@ package agent
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -143,6 +144,29 @@ func TestSanitizeLaunchCommand(t *testing.T) {
 	}
 }
 
+func TestHasFlagInHelp(t *testing.T) {
+	tests := []struct {
+		name string
+		help string
+		flag string
+		want bool
+	}{
+		{name: "exact flag line", help: "  --auto   Auto-approve", flag: "--auto", want: true},
+		{name: "flag with equals", help: "  --auto=true", flag: "--auto", want: true},
+		{name: "bracketed flag", help: "usage: cmd [--auto]", flag: "--auto", want: true},
+		{name: "does not match prefix of longer flag", help: "  --auto-approve  --autocompact", flag: "--auto", want: false},
+		{name: "does not match suffix", help: "  --no-auto", flag: "--auto", want: false},
+		{name: "empty help", help: "", flag: "--auto", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := hasFlagInHelp(tt.help, tt.flag); got != tt.want {
+				t.Errorf("hasFlagInHelp(%q, %q) = %v, want %v", tt.help, tt.flag, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestOpenCodeAgent(t *testing.T) {
 	oa := &OpenCodeAgent{}
 
@@ -176,6 +200,22 @@ func TestOpenCodeAgent(t *testing.T) {
 		t.Fatal("expected BuildLaunchCommand to require an explicit model")
 	}
 
+	resetHelpCache := func() {
+		helpCacheMu.Lock()
+		delete(helpCache, "opencode")
+		helpCacheMu.Unlock()
+	}
+	t.Cleanup(resetHelpCache)
+
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// OpenCode v1-style help advertising -m, --agent, --auto, and --pure
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte("#!/bin/sh\necho '-m --agent --auto --pure'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	resetHelpCache()
+
 	cmd, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "vendor/model", ReadOnly: true})
 	if err != nil {
 		t.Fatalf("BuildLaunchCommand failed: %v", err)
@@ -184,22 +224,82 @@ func TestOpenCodeAgent(t *testing.T) {
 	if !strings.Contains(cmdStr, "-m vendor/model") {
 		t.Errorf("expected the requested model, got %v", cmdStr)
 	}
-	if !strings.Contains(cmdStr, "--agent plan") {
-		t.Errorf("expected --agent plan for ReadOnly")
+	if !strings.Contains(cmdStr, "--agent plan") || !strings.Contains(cmdStr, "--pure") {
+		t.Errorf("expected --agent plan --pure for ReadOnly, got %v", cmdStr)
 	}
 
-	// BuildLaunchCommand custom model & read-only false
-	cmd2, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "custom/model", ReadOnly: false})
-	if err != nil {
-		t.Fatalf("BuildLaunchCommand failed: %v", err)
-	}
-	cmdStr2 := strings.Join(cmd2, " ")
-	if !strings.Contains(cmdStr2, "-m custom/model") {
-		t.Errorf("expected custom model, got %v", cmdStr2)
-	}
-	if strings.Contains(cmdStr2, "--agent plan") {
-		t.Errorf("did not expect --agent plan when ReadOnly is false")
-	}
+	// BuildLaunchCommand custom model & read-only false with mocked help outputs
+	t.Run("flag gating across opencode help outputs", func(t *testing.T) {
+		// 1. OpenCode v1-style help advertising -m, --agent, --auto, and --pure
+		if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte("#!/bin/sh\necho '-m --agent --auto --pure'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		cmdWithAgent, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "custom/model", ReadOnly: false})
+		if err != nil {
+			t.Fatalf("BuildLaunchCommand failed: %v", err)
+		}
+		cmdWithAgentStr := strings.Join(cmdWithAgent, " ")
+		if !strings.Contains(cmdWithAgentStr, "-m custom/model") || !strings.Contains(cmdWithAgentStr, "--agent build --auto") || !strings.Contains(cmdWithAgentStr, "--pure") {
+			t.Errorf("expected -m custom/model --agent build --auto --pure, got %q", cmdWithAgentStr)
+		}
+
+		// 2. OpenCode v2-style root help advertising only --auto (no -m/--model or --agent)
+		// must fail closed in both modes instead of passing unsupported root flags.
+		if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte("#!/bin/sh\necho '--auto'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		if _, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "custom/model", ReadOnly: false}); err == nil || !strings.Contains(err.Error(), "does not advertise -m/--model") {
+			t.Fatalf("expected actionable error for OpenCode v2 write mode without root -m/--model, got %v", err)
+		}
+		if _, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "custom/model", ReadOnly: true}); err == nil || !strings.Contains(err.Error(), "does not advertise -m/--model") {
+			t.Fatalf("expected actionable error for OpenCode v2 read-only mode without root -m/--model, got %v", err)
+		}
+
+		// 3. Help with -m and --auto (no --agent) succeeds in write mode, fails closed in read-only.
+		if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte("#!/bin/sh\necho '-m --auto'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		cmdNoAgent, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "custom/model", ReadOnly: false})
+		if err != nil {
+			t.Fatalf("BuildLaunchCommand failed: %v", err)
+		}
+		cmdNoAgentStr := strings.Join(cmdNoAgent, " ")
+		if strings.Contains(cmdNoAgentStr, "--agent") {
+			t.Errorf("did not expect --agent when help omits it, got %q", cmdNoAgentStr)
+		}
+		if !strings.Contains(cmdNoAgentStr, "--auto") {
+			t.Errorf("expected --auto when ReadOnly is false, got %q", cmdNoAgentStr)
+		}
+		if _, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "custom/model", ReadOnly: true}); err == nil || !strings.Contains(err.Error(), "does not advertise --agent") {
+			t.Fatalf("expected actionable error when --agent is missing in read-only mode, got %v", err)
+		}
+
+		// 4. Help advertising only --model (without -m) emits --model instead of -m.
+		if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte("#!/bin/sh\necho '--model --agent --auto'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		cmdLongModel, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "custom/model", ReadOnly: false})
+		if err != nil {
+			t.Fatalf("BuildLaunchCommand with --model failed: %v", err)
+		}
+		cmdLongModelStr := strings.Join(cmdLongModel, " ")
+		if !strings.Contains(cmdLongModelStr, "--model custom/model") || strings.Contains(cmdLongModelStr, " -m ") {
+			t.Errorf("expected --model custom/model without -m, got %q", cmdLongModelStr)
+		}
+
+		// 5. Help containing only --auto-approve must not satisfy --auto
+		if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte("#!/bin/sh\necho '-m --agent --auto-approve'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		if _, _, err := oa.BuildLaunchCommand(LaunchOptions{Model: "custom/model", ReadOnly: false}); err == nil || !strings.Contains(err.Error(), "does not support --auto") {
+			t.Fatalf("expected actionable error when only --auto-approve is present, got %v", err)
+		}
+	})
 
 	// IsReady
 	if !oa.IsReady("Welcome! Ask anything") {
@@ -260,6 +360,20 @@ func TestAgyAgent(t *testing.T) {
 		t.Errorf("DefaultCallsign(other) failed")
 	}
 
+	// Mock agy help so tests do not depend on the CI runner having agy installed.
+	resetHelpCache := func() {
+		helpCacheMu.Lock()
+		delete(helpCache, "agy")
+		helpCacheMu.Unlock()
+	}
+	t.Cleanup(resetHelpCache)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\necho '--mode --sandbox --dangerously-skip-permissions'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	resetHelpCache()
+
 	// BuildLaunchCommand
 	cmd, _, err := aa.BuildLaunchCommand(LaunchOptions{Model: "gemini-pro", Effort: "high", ReadOnly: true})
 	if err != nil {
@@ -273,10 +387,47 @@ func TestAgyAgent(t *testing.T) {
 		t.Fatal("expected invalid effort to fail")
 	}
 
-	cmd2, _, _ := aa.BuildLaunchCommand(LaunchOptions{})
-	if strings.Contains(strings.Join(cmd2, " "), "--mode plan") {
+	cmd2, _, err := aa.BuildLaunchCommand(LaunchOptions{ReadOnly: false})
+	if err != nil {
+		t.Fatalf("BuildLaunchCommand (write) failed: %v", err)
+	}
+	cmdStr2 := strings.Join(cmd2, " ")
+	if strings.Contains(cmdStr2, "--mode plan") {
 		t.Errorf("did not expect plan mode")
 	}
+	if !strings.Contains(cmdStr2, "--mode accept-edits --dangerously-skip-permissions --sandbox") {
+		t.Errorf("expected accept-edits with auto-approval and --sandbox when ReadOnly is false, got: %v", cmdStr2)
+	}
+
+	t.Run("flag gating without sandbox or mandatory flags", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\necho '--mode --dangerously-skip-permissions'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		cmdNoSandbox, _, err := aa.BuildLaunchCommand(LaunchOptions{ReadOnly: false})
+		if err != nil {
+			t.Fatalf("expected write mode to succeed without optional --sandbox, got %v", err)
+		}
+		if strings.Contains(strings.Join(cmdNoSandbox, " "), "--sandbox") {
+			t.Errorf("did not expect --sandbox when help omits it, got %v", cmdNoSandbox)
+		}
+
+		if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\necho '--mode'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		if _, _, err := aa.BuildLaunchCommand(LaunchOptions{ReadOnly: false}); err == nil || !strings.Contains(err.Error(), "--dangerously-skip-permissions") {
+			t.Fatalf("expected error when --dangerously-skip-permissions is missing, got %v", err)
+		}
+
+		if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\necho '--sandbox'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		if _, _, err := aa.BuildLaunchCommand(LaunchOptions{ReadOnly: true}); err == nil || !strings.Contains(err.Error(), "--mode plan") {
+			t.Fatalf("expected error when --mode is missing in read-only mode, got %v", err)
+		}
+	})
 
 	// IsReady
 	if !aa.IsReady("Antigravity CLI") || !aa.IsReady("Type a message") {
@@ -305,6 +456,28 @@ func TestClaudeAgent(t *testing.T) {
 		t.Errorf("StopCommand() = %q, want '/exit'", ca.StopCommand())
 	}
 
+	// Mock claude help so tests do not depend on the CI runner having claude installed.
+	resetHelpCache := func() {
+		helpCacheMu.Lock()
+		delete(helpCache, "claude")
+		helpCacheMu.Unlock()
+	}
+	t.Cleanup(resetHelpCache)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mockClaude := `#!/bin/sh
+cat <<'HELP'
+  --model <model>   alias ('opus', 'sonnet')
+  --permission-mode <mode>
+  --restricted
+  --strict-mcp-config
+HELP
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(mockClaude), 0755); err != nil {
+		t.Fatal(err)
+	}
+	resetHelpCache()
+
 	// BuildLaunchCommand
 	cmd, env, err := ca.BuildLaunchCommand(LaunchOptions{Model: "opus", ReadOnly: true})
 	if err != nil {
@@ -325,9 +498,28 @@ func TestClaudeAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildLaunchCommand failed: %v", err)
 	}
-	if strings.Contains(strings.Join(cmd2, " "), "--permission-mode") {
-		t.Errorf("did not expect read-only hardening when ReadOnly is false")
+	cmdStr2 := strings.Join(cmd2, " ")
+	if strings.Contains(cmdStr2, "--permission-mode plan") || strings.Contains(cmdStr2, "--disallowed-tools") || strings.Contains(cmdStr2, "--restricted") {
+		t.Errorf("did not expect read-only hardening when ReadOnly is false, got: %v", cmdStr2)
 	}
+	if !strings.Contains(cmdStr2, "--permission-mode bypassPermissions") || !strings.Contains(cmdStr2, "--strict-mcp-config") {
+		t.Errorf("expected --permission-mode bypassPermissions and --strict-mcp-config when ReadOnly is false, got: %v", cmdStr2)
+	}
+
+	t.Run("write mode fails closed without --permission-mode", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\necho '--strict-mcp-config'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+		if _, _, err := ca.BuildLaunchCommand(LaunchOptions{Model: "opus", ReadOnly: false}); err == nil || !strings.Contains(err.Error(), "--permission-mode") {
+			t.Fatalf("expected error when --permission-mode is missing in write mode, got %v", err)
+		}
+		// Restore full mock for ListModels below.
+		if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(mockClaude), 0755); err != nil {
+			t.Fatal(err)
+		}
+		resetHelpCache()
+	})
 
 	// IsReady
 	if !ca.IsReady("Welcome to Claude Code") || !ca.IsReady("Claude Code") {
@@ -335,6 +527,15 @@ func TestClaudeAgent(t *testing.T) {
 	}
 	if ca.IsReady("other prompt") {
 		t.Errorf("IsReady should return false")
+	}
+	if ca.IsReady("WARNING: Claude Code running in Bypass Permissions mode\n1. No, exit\n2. Yes, I accept") {
+		t.Errorf("IsReady should return false while bypass permissions confirmation dialog is open")
+	}
+	if ca.IsReady("WARNING: Claude Code running in\n  Bypass Permissions mode\nYes, I accept\nWelcome to Claude Code") {
+		t.Errorf("IsReady should require '? for shortcuts' after a wrapped dialog, not just the welcome banner")
+	}
+	if !ca.IsReady("WARNING: Claude Code running in\n  Bypass Permissions mode\nYes, I accept\nWelcome to Claude Code\n? for shortcuts") {
+		t.Errorf("IsReady should return true once bypass permissions dialog is accepted and prompt is rendered")
 	}
 
 	// IsTurnFinished
@@ -417,6 +618,29 @@ func TestCodexWaitsForFinalReply(t *testing.T) {
 	if !c.IsTurnFinished(mentioningHint, sender, "") {
 		t.Error("blocked a finished reply that mentioned esc to interrupt in its body")
 	}
+
+	// Writable-mode multi-tool sequence with a framed progress update sharing the turn ID.
+	writePreamble := `[ gemini over #e810 ]
+• [ CQ gpt-6.3-astra -> gemini #e810 ]
+  I'll patch the handler and run the test suite.
+  [ gpt-6.3-astra over #e810 ]
+• Edited handler.go (+12 -3)
+• Ran go test ./...
+• Working (14s • esc to interrupt)`
+	if c.IsTurnFinished(writePreamble, sender, "") {
+		t.Error("accepted writable progress update while Codex was still running tests")
+	}
+	writeFinal := writePreamble + `
+• [ CQ gpt-6.3-astra -> gemini #e810 ]
+  Updated handler.go and go test ./... passed.
+  [ gpt-6.3-astra over #e810 ]
+  Worked for 22s`
+	if !c.IsTurnFinished(writeFinal, sender, "") {
+		t.Fatal("missed writable final reply after framed progress update")
+	}
+	if body, ok := protocol.ExtractLatestTurn(writeFinal, sender, "gemini", "e810"); !ok || body != "Updated handler.go and go test ./... passed." {
+		t.Errorf("got body %q, want writable final reply only", body)
+	}
 }
 
 func TestCodexAgent(t *testing.T) {
@@ -433,16 +657,28 @@ func TestCodexAgent(t *testing.T) {
 	}
 
 	// BuildLaunchCommand
-	cmd, _, err := cda.BuildLaunchCommand(LaunchOptions{Model: "o3", ReadOnly: true})
+	cmd, _, err := cda.BuildLaunchCommand(LaunchOptions{Model: "gpt-6-astra", ReadOnly: true, Cwd: "/tmp/work"})
 	if err != nil {
 		t.Fatalf("BuildLaunchCommand failed: %v", err)
 	}
 	cmdStr := strings.Join(cmd, " ")
-	if !strings.Contains(cmdStr, "--no-alt-screen") || !strings.Contains(cmdStr, "-m o3") || !strings.Contains(cmdStr, "-s read-only") {
+	if !strings.Contains(cmdStr, "--no-alt-screen") || !strings.Contains(cmdStr, "-m gpt-6-astra") || !strings.Contains(cmdStr, "-s read-only") || !strings.Contains(cmdStr, "-C /tmp/work") {
 		t.Errorf("unexpected command: %v", cmdStr)
 	}
 	if !strings.Contains(cmdStr, "-a untrusted") && !strings.Contains(cmdStr, "-a on-request") {
 		t.Errorf("expected sandbox escalation to require approval, got: %v", cmdStr)
+	}
+
+	cmdWrite, _, err := cda.BuildLaunchCommand(LaunchOptions{Model: "gpt-6-astra", ReadOnly: false, Cwd: "/tmp/work"})
+	if err != nil {
+		t.Fatalf("BuildLaunchCommand (write) failed: %v", err)
+	}
+	cmdWriteStr := strings.Join(cmdWrite, " ")
+	if !strings.Contains(cmdWriteStr, "-s workspace-write -a never") || !strings.Contains(cmdWriteStr, "-C /tmp/work") {
+		t.Errorf("expected workspace-write and -a never with -C in write mode, got: %v", cmdWriteStr)
+	}
+	if strings.Contains(cmdWriteStr, "-s read-only") {
+		t.Errorf("did not expect read-only sandbox in write mode, got: %v", cmdWriteStr)
 	}
 
 	// IsReady
@@ -470,10 +706,127 @@ func TestCodexAgent(t *testing.T) {
 		t.Errorf("IsTurnFinished failed")
 	}
 
-	// Codex has no listing command; saying so beats returning a stale snapshot.
-	if _, err := cda.ListModels(); err == nil {
-		t.Fatal("expected ListModels to report that codex cannot list models")
-	}
+	t.Run("BuildLaunchCommand propagates absolute CODEX_HOME", func(t *testing.T) {
+		base := t.TempDir()
+		origWd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(base); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWd) })
+		t.Setenv("CODEX_HOME", "custom-codex")
+		_, env, err := cda.BuildLaunchCommand(LaunchOptions{Model: "gpt-6-astra", ReadOnly: false, Cwd: base})
+		if err != nil {
+			t.Fatalf("BuildLaunchCommand failed: %v", err)
+		}
+		want := filepath.Join(base, "custom-codex")
+		if env["CODEX_HOME"] != want {
+			t.Errorf("env[CODEX_HOME] = %q, want %q", env["CODEX_HOME"], want)
+		}
+	})
+
+	// ListModels from CODEX_HOME/models_cache.json
+	t.Run("ListModels reads visible models from cache", func(t *testing.T) {
+		codexHome := t.TempDir()
+		t.Setenv("CODEX_HOME", codexHome)
+		cacheJSON := `{
+			"models": [
+				{"slug": "gpt-6.1-sol", "visibility": "list"},
+				{"slug": "gpt-6-astra", "visibility": "list"},
+				{"slug": "gpt-6-astra", "visibility": "list"},
+				{"slug": "bad\u001b[31mslug", "visibility": "list"},
+				{"slug": "trailing-newline\n", "visibility": "list"},
+				{"slug": "codex-auto-review", "visibility": "hide"},
+				{"slug": "", "visibility": "list"}
+			]
+		}`
+		if err := os.WriteFile(filepath.Join(codexHome, "models_cache.json"), []byte(cacheJSON), 0644); err != nil {
+			t.Fatalf("failed to write models_cache.json: %v", err)
+		}
+		models, err := cda.ListModels()
+		if err != nil {
+			t.Fatalf("ListModels failed: %v", err)
+		}
+		if len(models) != 2 || models[0] != "gpt-6-astra" || models[1] != "gpt-6.1-sol" {
+			t.Fatalf("ListModels = %v, want [gpt-6-astra gpt-6.1-sol]", models)
+		}
+	})
+
+	t.Run("ListModels falls back to HOME/.codex", func(t *testing.T) {
+		homeDir := t.TempDir()
+		t.Setenv("CODEX_HOME", "")
+		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
+		dotCodex := filepath.Join(homeDir, ".codex")
+		if err := os.MkdirAll(dotCodex, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		cacheJSON := `{"models": [{"slug": "gpt-6-astra"}]}`
+		if err := os.WriteFile(filepath.Join(dotCodex, "models_cache.json"), []byte(cacheJSON), 0644); err != nil {
+			t.Fatalf("failed to write models_cache.json: %v", err)
+		}
+		models, err := cda.ListModels()
+		if err != nil || len(models) != 1 || models[0] != "gpt-6-astra" {
+			t.Fatalf("ListModels = %v, %v; want [gpt-6-astra], nil", models, err)
+		}
+	})
+
+	t.Run("ListModels preserves exact CODEX_HOME path and does not fall back to HOME", func(t *testing.T) {
+		homeDir := t.TempDir()
+		dotCodex := filepath.Join(homeDir, ".codex")
+		if err := os.MkdirAll(dotCodex, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dotCodex, "models_cache.json"), []byte(`{"models": [{"slug": "home-fallback-model"}]}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
+
+		// Missing cache in explicitly configured CODEX_HOME must not silently read HOME/.codex
+		missingCodexHome := filepath.Join(t.TempDir(), "custom-codex ")
+		t.Setenv("CODEX_HOME", missingCodexHome)
+		if _, err := cda.ListModels(); err == nil {
+			t.Fatal("expected error when explicit CODEX_HOME has no models_cache.json")
+		}
+
+		// Populate the path with trailing space to verify exact path preservation
+		if err := os.MkdirAll(missingCodexHome, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(missingCodexHome, "models_cache.json"), []byte(`{"models": [{"slug": "gpt-6-astra"}]}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		models, err := cda.ListModels()
+		if err != nil || len(models) != 1 || models[0] != "gpt-6-astra" {
+			t.Fatalf("ListModels with trailing-space CODEX_HOME = %v, %v; want [gpt-6-astra], nil", models, err)
+		}
+	})
+
+	t.Run("ListModels errors on missing, malformed, or empty cache", func(t *testing.T) {
+		codexHome := t.TempDir()
+		t.Setenv("CODEX_HOME", codexHome)
+		if _, err := cda.ListModels(); err == nil {
+			t.Fatal("expected error when models_cache.json is missing")
+		}
+
+		cachePath := filepath.Join(codexHome, "models_cache.json")
+		if err := os.WriteFile(cachePath, []byte("not-json"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cda.ListModels(); err == nil {
+			t.Fatal("expected error when models_cache.json is malformed")
+		}
+
+		if err := os.WriteFile(cachePath, []byte(`{"models":[{"slug":"hidden","visibility":"hide"}]}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cda.ListModels(); err == nil {
+			t.Fatal("expected error when models_cache.json has no listable models")
+		}
+	})
 }
 
 func TestAgentAvailableMethods(t *testing.T) {
