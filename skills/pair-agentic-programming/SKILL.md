@@ -99,7 +99,7 @@ agent-pair start --leader agy --follower opencode --model <selected-model-id>
    - If the listed models include a **unique** canonical ID matching the user's request, restart once with that canonical model ID, preserving `--leader`, `--follower`, `--mux`, `--cwd`, `--effort`, permission mode (`--write` / `--read-only`), and any explicit callsign overrides. If multiple candidates match (for example `gpt-6-astra`, `gpt-6.2-astra`, and `gpt-6.3-astra` for `astra`), ask the user which ID to use rather than guessing.
    - Do not retry the exact same model ID that just failed (a local cache can include a model the current account is not entitled to). If the exact ID already failed or no matching model is listed, report the available/cached models to the user and ask which one to use.
 
-`agent-pair` detects `tmux`, `zellij`, or `herdr`. Prefer `tmux`, which reports pane ids reliably. Use `--leader-model` or either callsign override only when automatic callsign selection is unsuitable.
+`agent-pair` detects `tmux`, `zellij`, `herdr`, or `wezterm`. Users already inside WezTerm can start the lead agent directly without launching `tmux` first. Auto-detection checks `tmux`, `zellij`, active `herdr` environment variables, `wezterm`, and finally a running `herdr` server; pass `--mux wezterm` (or another name) to select a multiplexer explicitly. Note that `wezterm cli split-pane` does not offer `--no-focus`, so creating a follower pane in WezTerm may move focus to it. Prefer `tmux` when you want splits that preserve leader focus and report pane ids reliably. Use `--leader-model` or either callsign override only when automatic callsign selection is unsuitable.
 
 ## Work with the follower
 
@@ -125,7 +125,7 @@ In **write-enabled mode** (`--write`), you may delegate scoped file edits or ver
 
 ## Use agent-pair for everything that touches the follower or its pane
 
-`agent-pair` is the only interface to the follower. Do not run `tmux`, `zellij`, or `herdr` commands against the follower's pane, the user's panes, or the window layout: no capturing, resizing, zooming, focusing, or killing panes. The panes belong to the user's workspace.
+`agent-pair` is the only interface to the follower. Do not run `tmux`, `zellij`, `herdr`, or `wezterm cli` commands against the follower's pane, the user's panes, or the window layout: no capturing, resizing, zooming, focusing, or killing panes. The panes belong to the user's workspace.
 
 If a reply looks incomplete or garbled, or `agent-pair` reports an error, do not work around it with the multiplexer. When `wait` reports that a reply is longer than the captured output, ask the follower with `agent-pair turn` to resend it in shorter parts. For anything else, tell the user what failed.
 

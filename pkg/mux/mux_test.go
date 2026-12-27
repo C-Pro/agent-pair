@@ -92,9 +92,10 @@ func TestDetectActive(t *testing.T) {
 
 	// Case 1: No multiplexer available
 	registry = map[string]Multiplexer{
-		"tmux":   &mockMultiplexer{name: "tmux", available: false},
-		"zellij": &mockMultiplexer{name: "zellij", available: false},
-		"herdr":  &mockMultiplexer{name: "herdr", available: false},
+		"tmux":    &mockMultiplexer{name: "tmux", available: false},
+		"zellij":  &mockMultiplexer{name: "zellij", available: false},
+		"herdr":   &mockMultiplexer{name: "herdr", available: false},
+		"wezterm": &mockMultiplexer{name: "wezterm", available: false},
 	}
 	_, err := DetectActive()
 	if err == nil || !strings.Contains(err.Error(), "not running inside") {
@@ -103,9 +104,10 @@ func TestDetectActive(t *testing.T) {
 
 	// Case 2: One active multiplexer detected
 	registry = map[string]Multiplexer{
-		"tmux":   &mockMultiplexer{name: "tmux", available: true, active: false},
-		"zellij": &mockMultiplexer{name: "zellij", available: true, active: true},
-		"herdr":  &mockMultiplexer{name: "herdr", available: true, active: false},
+		"tmux":    &mockMultiplexer{name: "tmux", available: true, active: false},
+		"zellij":  &mockMultiplexer{name: "zellij", available: true, active: true},
+		"herdr":   &mockMultiplexer{name: "herdr", available: true, active: false},
+		"wezterm": &mockMultiplexer{name: "wezterm", available: true, active: false},
 	}
 	m, err := DetectActive()
 	if err != nil {
@@ -117,9 +119,10 @@ func TestDetectActive(t *testing.T) {
 
 	// Case 3: Priority when multiple active: tmux wins
 	registry = map[string]Multiplexer{
-		"tmux":   &mockMultiplexer{name: "tmux", available: true, active: true},
-		"zellij": &mockMultiplexer{name: "zellij", available: true, active: true},
-		"herdr":  &mockMultiplexer{name: "herdr", available: true, active: true},
+		"tmux":    &mockMultiplexer{name: "tmux", available: true, active: true},
+		"zellij":  &mockMultiplexer{name: "zellij", available: true, active: true},
+		"herdr":   &mockMultiplexer{name: "herdr", available: true, active: true},
+		"wezterm": &mockMultiplexer{name: "wezterm", available: true, active: true},
 	}
 	m, err = DetectActive()
 	if err != nil {
@@ -129,11 +132,27 @@ func TestDetectActive(t *testing.T) {
 		t.Errorf("expected tmux to win active priority, got %s", m.Name())
 	}
 
-	// Case 4: Installed but inactive multiplexers must not be selected.
+	// Case 4: Active wezterm beats fallback-only herdr
 	registry = map[string]Multiplexer{
-		"tmux":   &mockMultiplexer{name: "tmux", available: false, active: false},
-		"zellij": &mockMultiplexer{name: "zellij", available: true, active: false},
-		"herdr":  &mockMultiplexer{name: "herdr", available: true, active: false},
+		"tmux":    &mockMultiplexer{name: "tmux", available: true, active: false},
+		"zellij":  &mockMultiplexer{name: "zellij", available: true, active: false},
+		"herdr":   &mockMultiplexer{name: "herdr", available: true, active: true},
+		"wezterm": &mockMultiplexer{name: "wezterm", available: true, active: true},
+	}
+	m, err = DetectActive()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if m.Name() != "wezterm" {
+		t.Errorf("expected wezterm to beat fallback-only herdr, got %s", m.Name())
+	}
+
+	// Case 5: Installed but inactive multiplexers must not be selected.
+	registry = map[string]Multiplexer{
+		"tmux":    &mockMultiplexer{name: "tmux", available: false, active: false},
+		"zellij":  &mockMultiplexer{name: "zellij", available: true, active: false},
+		"herdr":   &mockMultiplexer{name: "herdr", available: true, active: false},
+		"wezterm": &mockMultiplexer{name: "wezterm", available: true, active: false},
 	}
 	if _, err = DetectActive(); err == nil || !strings.Contains(err.Error(), "not running inside") {
 		t.Errorf("expected inactive multiplexer error, got %v", err)
@@ -527,6 +546,7 @@ func TestZellijMuxOperations(t *testing.T) {
 }
 
 func TestHerdrMuxOperations(t *testing.T) {
+	clearMuxEnv(t)
 	setupMockBinDir(t)
 	hm := &HerdrMux{}
 

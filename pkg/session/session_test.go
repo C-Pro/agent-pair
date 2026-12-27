@@ -22,11 +22,24 @@ func pinCacheDir(t *testing.T, dir string, err error) {
 	t.Cleanup(func() { userCacheDir = previous })
 }
 
+func clearMuxEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"TMUX", "TMUX_PANE",
+		"ZELLIJ", "ZELLIJ_PANE_ID",
+		"HERDR_PANE_ID", "HERDR_SESSION",
+		"WEZTERM_PANE", "WEZTERM_UNIX_SOCKET",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
 func setupTestCacheDir(t *testing.T) string {
 	t.Helper()
 	tempDir := t.TempDir()
 	pinCacheDir(t, tempDir, nil)
 	t.Setenv("HOME", tempDir)
+	clearMuxEnv(t)
 	return tempDir
 }
 
@@ -200,6 +213,85 @@ func TestSessionIsScopedToLeaderPane(t *testing.T) {
 	if !Exists() {
 		t.Fatal("session was not found in its original leader pane")
 	}
+}
+
+func TestSessionIsScopedToWezTermPaneAndSocket(t *testing.T) {
+	setupTestCacheDir(t)
+
+	t.Setenv("WEZTERM_PANE", "0")
+	t.Setenv("WEZTERM_UNIX_SOCKET", "/tmp/wezterm/gui-sock-1")
+	if err := Save(&Session{ID: "sock1-pane0"}); err != nil {
+		t.Fatalf("Save() failed: %v", err)
+	}
+
+	// Equivalent cleaned path hits the same scope.
+	t.Setenv("WEZTERM_UNIX_SOCKET", "/tmp/wezterm//gui-sock-1")
+	if !Exists() {
+		t.Fatal("cleaned socket path did not match original session scope")
+	}
+
+	// Different pane in the same WezTerm instance is isolated.
+	t.Setenv("WEZTERM_PANE", "1")
+	t.Setenv("WEZTERM_UNIX_SOCKET", "/tmp/wezterm/gui-sock-1")
+	if Exists() {
+		t.Fatal("session from WezTerm pane 0 leaked into pane 1")
+	}
+
+	// Same pane ID in a different WezTerm instance is isolated.
+	t.Setenv("WEZTERM_PANE", "0")
+	t.Setenv("WEZTERM_UNIX_SOCKET", "/tmp/wezterm/gui-sock-2")
+	if Exists() {
+		t.Fatal("session from gui-sock-1 leaked into gui-sock-2")
+	}
+
+	// Same pane ID without a socket is isolated from a socket-scoped session.
+	t.Setenv("WEZTERM_UNIX_SOCKET", "")
+	if Exists() {
+		t.Fatal("socket-scoped session leaked into socketless WezTerm scope")
+	}
+
+	// Nested multiplexer without its own pane variable falls back to cwd, not outer WezTerm.
+	t.Setenv("WEZTERM_PANE", "0")
+	t.Setenv("WEZTERM_UNIX_SOCKET", "/tmp/wezterm/gui-sock-1")
+	for _, nestedEnv := range []string{"TMUX", "ZELLIJ", "HERDR_SESSION"} {
+		t.Run("nested_"+nestedEnv, func(t *testing.T) {
+			setupTestCacheDir(t)
+			t.Setenv("WEZTERM_PANE", "0")
+			t.Setenv("WEZTERM_UNIX_SOCKET", "/tmp/wezterm/gui-sock-1")
+			if err := Save(&Session{ID: "wezterm-outer"}); err != nil {
+				t.Fatalf("Save() failed: %v", err)
+			}
+			t.Setenv(nestedEnv, "active")
+			if Exists() {
+				t.Fatalf("outer WezTerm session leaked when %s is set", nestedEnv)
+			}
+		})
+	}
+
+	// Invalid WEZTERM_PANE falls back to cwd scope instead of colliding on arbitrary text.
+	t.Run("invalid_wezterm_pane_falls_back_to_cwd", func(t *testing.T) {
+		setupTestCacheDir(t)
+		cwd := t.TempDir()
+		origWd, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd failed: %v", err)
+		}
+		if err := os.Chdir(cwd); err != nil {
+			t.Fatalf("Chdir failed: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWd) })
+		resolvedWd, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd after Chdir failed: %v", err)
+		}
+
+		t.Setenv("WEZTERM_PANE", "not-a-number")
+		got := sessionScope()
+		want := "cwd:" + filepath.Clean(resolvedWd)
+		if got != want {
+			t.Fatalf("sessionScope() = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestClearReturnsRemoveError(t *testing.T) {

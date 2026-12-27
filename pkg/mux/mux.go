@@ -32,6 +32,13 @@ type Multiplexer interface {
 	ClosePane(handle *PaneHandle) error
 }
 
+// envActiveDetector is implemented by adapters whose DetectActive falls back
+// to probing a background server, so auto-detection prefers an explicitly
+// active terminal environment over an unrelated background server.
+type envActiveDetector interface {
+	detectEnvActive() bool
+}
+
 var registry = make(map[string]Multiplexer)
 
 // Register registers a multiplexer implementation.
@@ -47,19 +54,34 @@ func Get(name string) (Multiplexer, error) {
 		}
 		return m, nil
 	}
-	return nil, fmt.Errorf("unknown multiplexer %q (supported: tmux, zellij, herdr)", name)
+	return nil, fmt.Errorf("unknown multiplexer %q (supported: tmux, zellij, herdr, wezterm)", name)
 }
 
 // DetectActive detects which multiplexer is currently running in the active terminal environment.
 func DetectActive() (Multiplexer, error) {
-	// First priority: check active environments
-	for _, name := range []string{"tmux", "zellij", "herdr"} {
+	// First priority: check explicitly active multiplexer environments.
+	// Order: tmux -> zellij -> herdr (env only) -> wezterm -> herdr (server fallback).
+	for _, name := range []string{"tmux", "zellij"} {
 		if m, ok := registry[name]; ok && m.Available() && m.DetectActive() {
 			return m, nil
 		}
 	}
+	if m, ok := registry["herdr"]; ok && m.Available() {
+		if ed, ok := m.(envActiveDetector); ok && ed.detectEnvActive() {
+			return m, nil
+		}
+	}
+	if m, ok := registry["wezterm"]; ok && m.DetectActive() {
+		if !m.Available() {
+			return nil, fmt.Errorf("multiplexer %q is active in the environment, but is not installed or available on PATH", m.Name())
+		}
+		return m, nil
+	}
+	if m, ok := registry["herdr"]; ok && m.Available() && m.DetectActive() {
+		return m, nil
+	}
 
-	return nil, fmt.Errorf("not running inside a supported terminal multiplexer (tmux, zellij, herdr)")
+	return nil, fmt.Errorf("not running inside a supported terminal multiplexer (tmux, zellij, herdr, wezterm)")
 }
 
 // DetectOrGet resolves multiplexer by name or auto-detects if "auto" / empty.
