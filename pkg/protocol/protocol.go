@@ -178,14 +178,30 @@ func ExtractLatestTurn(screen, sender, recipient, turnID string) (string, bool) 
 
 	// 1. Strict: [ CQ <sender> -> <recipient> #id ] ... [ <sender> over #id ]
 	strictRe := regexp.MustCompile(fmt.Sprintf(`(?s)\[\s*CQ\s+%s\s*->\s*%s%s\s*\]\s*(.*?)\s*\[\s*%s\s+(?:over|out)%s\s*\]`, qs, qr, id, qs, id))
-	if matches := strictRe.FindAllStringSubmatch(cleaned, -1); len(matches) > 0 {
-		return strings.TrimSpace(matches[len(matches)-1][1]), true
-	}
+	strictMatches := strictRe.FindAllStringSubmatchIndex(cleaned, -1)
 
 	// 2. Relaxed, for TUIs that strip the brackets out of the envelope.
-	relaxedRe := regexp.MustCompile(fmt.Sprintf(`(?si)(?:\[\s*)?CQ\s+%s\s*->\s*%s%s(?:\s*\])?\s*(.*?)\s*(?:\[\s*)?%s\s+(?:over|out)%s(?:\s*\])?`, qs, qr, id, qs, id))
-	if matches := relaxedRe.FindAllStringSubmatch(cleaned, -1); len(matches) > 0 {
-		return strings.TrimSpace(matches[len(matches)-1][1]), true
+	// Require the closer to be bracketed or alone on its line (matching
+	// turnEndPattern) so trailing prose cannot override an earlier reply, and
+	// pick whichever envelope ends later so a strict preamble never hides a
+	// relaxed final answer.
+	relaxedRe := regexp.MustCompile(fmt.Sprintf(
+		`(?sim)(?:\[\s*)?CQ\s+%s\s*->\s*%s%s(?:\s*\])?\s*(.*?)\s*(?:\[\s*%s\s+(?:over|out)%s\s*\]|^\s*%s\s+(?:over|out)%s\s*$)`,
+		qs, qr, id, qs, id, qs, id,
+	))
+	relaxedMatches := relaxedRe.FindAllStringSubmatchIndex(cleaned, -1)
+
+	var best []int
+	if len(strictMatches) > 0 {
+		best = strictMatches[len(strictMatches)-1]
+	}
+	if len(relaxedMatches) > 0 {
+		if rm := relaxedMatches[len(relaxedMatches)-1]; best == nil || rm[1] > best[1] {
+			best = rm
+		}
+	}
+	if best != nil {
+		return strings.TrimSpace(cleaned[best[2]:best[3]]), true
 	}
 
 	// 3. Fallback: the text preceding the sender's closing marker.
@@ -210,6 +226,18 @@ func ExtractLatestTurn(screen, sender, recipient, turnID string) (string, bool) 
 // turnID may be empty, which matches a marker carrying any id or none.
 func HasTurnFinished(screen, sender, turnID string) bool {
 	return turnEndPattern(sender, turnID).MatchString(StripANSI(screen))
+}
+
+// HasTurnFinishedAfter reports whether cleanScreen contains a closing marker
+// from sender starting at or after offset. Matching against the full string
+// preserves real line boundaries so text on the same line after offset cannot
+// trigger the unbracketed line-anchored marker pattern.
+func HasTurnFinishedAfter(cleanScreen, sender, turnID string, offset int) bool {
+	if offset < 0 {
+		offset = 0
+	}
+	matches := turnEndPattern(sender, turnID).FindAllStringIndex(cleanScreen, -1)
+	return len(matches) > 0 && matches[len(matches)-1][0] >= offset
 }
 
 // CountTurnEndMarkers returns the number of completed response markers from a

@@ -102,17 +102,18 @@ func (c *CodexAgent) IsReady(screenOutput string) bool {
 	return true
 }
 
-var codexInterruptHint = regexp.MustCompile(`(?i)\besc\s+(?:to\s+)?interrupt\b`)
+var codexBusyHint = regexp.MustCompile(`(?i)\besc\s+(?:to\s+)?(?:interrupt|cancel)\b`)
 
 func (c *CodexAgent) IsTurnFinished(screenOutput string, callsign string, turnID string) bool {
 	// Codex can frame a progress update before running tools. Its live
-	// interrupt hint appears below that update. Older hints can remain in
-	// scrollback, so only a closer after the last hint counts.
+	// activity or approval hint appears below that update. Older hints can
+	// remain in scrollback, so only a closer after the last hint counts.
 	clean := protocol.StripANSI(screenOutput)
-	if hints := codexInterruptHint.FindAllStringIndex(clean, -1); len(hints) > 0 {
-		clean = clean[hints[len(hints)-1][1]:]
+	offset := 0
+	if hints := codexBusyHint.FindAllStringIndex(clean, -1); len(hints) > 0 {
+		offset = hints[len(hints)-1][1]
 	}
-	return protocol.HasTurnFinished(clean, callsign, turnID)
+	return protocol.HasTurnFinishedAfter(clean, callsign, turnID, offset)
 }
 
 func (c *CodexAgent) StopCommand() string {
