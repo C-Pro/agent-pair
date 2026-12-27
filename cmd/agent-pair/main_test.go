@@ -148,6 +148,9 @@ exit 0
 
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TMUX", "/tmp/tmux-mock/default,1,0")
+	// Pin a leader pane id so session scoping does not change when a test calls
+	// os.Chdir (CI runners have no TMUX_PANE set).
+	t.Setenv("TMUX_PANE", "%1")
 	t.Setenv("AGENT_PAIR_MOCK_SEND_FAIL", "0")
 	t.Setenv("AGENT_PAIR_MOCK_SKIP_ACK", "0")
 	t.Setenv("AGENT_PAIR_LEADER", "agy")
