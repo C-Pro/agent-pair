@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/cpro/agent-pair/pkg/protocol"
 )
 
 func TestDeriveCallsign(t *testing.T) {
@@ -359,6 +361,76 @@ func TestClaudeAgent(t *testing.T) {
 	models, err := ca.ListModels()
 	if err != nil || len(models) == 0 {
 		t.Fatalf("ListModels failed: %v", err)
+	}
+}
+
+func TestCodexWaitsForFinalReply(t *testing.T) {
+	c := &CodexAgent{}
+	const sender = "gpt-6.3-astra"
+	const preamble = `[ gemini over #d554 ]
+• [ CQ gpt-6.3-astra -> gemini #d554 ]
+  I'll trace the export reads.
+  [ gpt-6.3-astra over #d554 ]
+• Explored
+  └ Read export.go
+`
+	// Both wait and the handshake check the id first, then ask the adapter
+	// about activity with an empty id to allow untagged replies.
+	if !protocol.IsTurnComplete(preamble, sender, "gemini", "d554") {
+		t.Fatal("expected a complete envelope in the preamble")
+	}
+	busy := preamble + "• Working (9s • esc to interrupt)\n\n› Ask Codex to do anything\n"
+	if c.IsTurnFinished(busy, sender, "") {
+		t.Error("accepted a framed preamble while Codex was working")
+	}
+	if c.IsTurnFinished(preamble+"• Reading (10s • \x1b[1mEsc\x1b[0m to\n  interrupt)", sender, "d554") {
+		t.Error("missed a styled, wrapped interrupt hint")
+	}
+
+	// Approval prompts in read-only mode replace the working hint with an
+	// interactive cancel hint; keep waiting instead of accepting the preamble.
+	approval := preamble + "Would you like to run the following command?\nPress enter to confirm or esc to cancel\n"
+	if c.IsTurnFinished(approval, sender, "") {
+		t.Error("accepted a framed preamble while Codex was waiting for approval")
+	}
+
+	// Text immediately after an interrupt hint on the same line must not be
+	// treated as a line-anchored unbracketed closing marker.
+	if c.IsTurnFinished("Press esc to interrupt "+sender+" over", sender, "") {
+		t.Error("treated mid-line text after the hint as an unbracketed closer")
+	}
+
+	// A stale activity line in scrollback must not block a later answer.
+	final := busy + `• [ CQ gpt-6.3-astra -> gemini #d554 ]
+  Export reads from a snapshot.
+  [ gpt-6.3-astra over #d554 ]
+  Worked for 17s`
+	if !c.IsTurnFinished(final, sender, "") {
+		t.Fatal("missed the final reply")
+	}
+	if body, ok := protocol.ExtractLatestTurn(final, sender, "gemini", "d554"); !ok || body != "Export reads from a snapshot." {
+		t.Errorf("got body %q, want the final answer only", body)
+	}
+
+	// In --no-alt-screen mode Codex usually erases the live hint when finishing.
+	cleared := preamble + `• [ CQ gpt-6.3-astra -> gemini #d554 ]
+  Export reads from a snapshot.
+  [ gpt-6.3-astra over #d554 ]
+  Worked for 17s`
+	if !c.IsTurnFinished(cleared, sender, "") {
+		t.Fatal("missed the final reply when the live hint was cleared")
+	}
+	if body, ok := protocol.ExtractLatestTurn(cleared, sender, "gemini", "d554"); !ok || body != "Export reads from a snapshot." {
+		t.Errorf("got body %q, want the final answer only when hint cleared", body)
+	}
+
+	// Mentioning the hint inside the reply body (before the closer) must still complete.
+	mentioningHint := `[ gemini over #d554 ]
+• [ CQ gpt-6.3-astra -> gemini #d554 ]
+  The adapter waits while esc to interrupt is shown below the closer.
+  [ gpt-6.3-astra over #d554 ]`
+	if !c.IsTurnFinished(mentioningHint, sender, "") {
+		t.Error("blocked a finished reply that mentioned esc to interrupt in its body")
 	}
 }
 
