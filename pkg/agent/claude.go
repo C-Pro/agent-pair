@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -46,11 +47,16 @@ func (c *ClaudeAgent) BuildLaunchCommand(opts LaunchOptions) ([]string, map[stri
 		if supportsFlag("claude", "--restricted") {
 			cmd = append(cmd, "--restricted")
 		}
-		// Load no MCP servers: they are the follower's widest path to third
-		// party tools and to data leaving this machine.
-		if supportsFlag("claude", "--strict-mcp-config") {
-			cmd = append(cmd, "--strict-mcp-config")
+	} else {
+		if !supportsFlag("claude", "--permission-mode") {
+			return nil, nil, fmt.Errorf("installed claude binary does not support --permission-mode for write-enabled mode; upgrade claude or use read-only mode")
 		}
+		cmd = append(cmd, "--permission-mode", "bypassPermissions")
+	}
+	// Load no MCP servers in either mode: they are the widest path to unvetted
+	// third-party tools and data leaving this machine.
+	if supportsFlag("claude", "--strict-mcp-config") {
+		cmd = append(cmd, "--strict-mcp-config")
 	}
 
 	// The default renderer draws on the alternate screen, which keeps no
@@ -63,10 +69,26 @@ func (c *ClaudeAgent) BuildLaunchCommand(opts LaunchOptions) ([]string, map[stri
 
 func (c *ClaudeAgent) IsReady(screenOutput string) bool {
 	clean := protocol.CleanTUIArtifacts(screenOutput)
-	return strings.Contains(clean, "Claude Code") ||
-		strings.Contains(clean, "Welcome to Claude Code") ||
+	if !strings.Contains(clean, "Claude Code") &&
+		!strings.Contains(clean, "Welcome to Claude Code") &&
 		// Fall back to the prompt box, which survives banner changes.
-		strings.Contains(clean, "? for shortcuts")
+		!strings.Contains(clean, "? for shortcuts") {
+		return false
+	}
+
+	dialogPhrases := []string{
+		"WARNING: Claude Code running in Bypass Permissions mode",
+		"In Bypass Permissions mode, Claude Code will not ask",
+		"Yes, I accept",
+		"Do you trust the files in this folder?",
+	}
+	// Only an active input prompt after a dialog proves it was dismissed; a
+	// welcome banner alone can remain visible above or beside the dialog.
+	if isBlockedByDialog(clean, dialogPhrases, []string{"? for shortcuts"}) {
+		return false
+	}
+
+	return true
 }
 
 func (c *ClaudeAgent) IsTurnFinished(screenOutput string, callsign string, turnID string) bool {

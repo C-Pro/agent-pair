@@ -35,10 +35,12 @@ func FormatTurn(sender, recipient, message, turnID string) string {
 
 // FormatBootstrapPrompt creates the initial instruction given to the follower agent.
 func FormatBootstrapPrompt(leaderCallsign, followerCallsign, workingDir, turnID string, readOnly bool) string {
-	roConstraint := ""
-	if readOnly {
-		roConstraint = `- You have READ-ONLY permissions. DO NOT create, modify, or delete any files, and DO NOT run destructive shell commands, execute or compile code. You can read, inspect, and analyze code freely.
+	permissions := `- You have READ-ONLY permissions. DO NOT create, modify, or delete any files, and DO NOT run destructive shell commands, execute or compile code. You can read, inspect, and analyze code freely.
 - You may ASK the lead agent to run benign verification steps on your behalf: linting, type checking, compiling, or running the test suite. State the exact command and why you want it. The lead decides whether to run it, and will refuse anything that writes outside the workspace, touches production, moves data off this machine, or has side effects beyond the build and test caches.
+`
+	if !readOnly {
+		permissions = `- You have WRITE-ENABLED permissions with auto-approval. You may create, modify, or delete files in the working directory and run build, lint, type-check, or test commands to complete tasks delegated by the lead agent.
+- Coordinate file ownership with the lead agent to avoid conflicting edits, keep changes scoped to what was requested, and report modified files and verification results in your reply.
 `
 	}
 
@@ -64,7 +66,7 @@ Ready for pair programming as %s. Standing by.`,
 		followerCallsign,
 		leaderCallsign,
 		workingDir,
-		roConstraint,
+		permissions,
 		turnID,
 		followerCallsign,
 	)

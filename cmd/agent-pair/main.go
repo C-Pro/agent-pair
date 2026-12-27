@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -84,11 +85,34 @@ EXAMPLES:
   # Pair Claude Code with a read-only Claude follower on Opus 5
   agent-pair start --leader claude --follower claude --model claude-opus-5
 
+  # Pair Antigravity with a write-enabled Codex follower on GPT-6 Astra
+  agent-pair start --leader agy --follower codex --model gpt-6-astra --write
+
   # Send a turn and wait for reply
   agent-pair turn "What are the tradeoffs of using Go channels vs mutexes here?"
 
   # Stop session and close pane
   agent-pair stop`)
+}
+
+func resolveReadOnly(fs *flag.FlagSet, readOnlyFlag, writeFlag bool) (bool, error) {
+	var readOnlySet, writeSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "read-only":
+			readOnlySet = true
+		case "write":
+			writeSet = true
+		}
+	})
+
+	if readOnlySet && writeSet && writeFlag != !readOnlyFlag {
+		return false, fmt.Errorf("conflicting flags: --read-only=%v and --write=%v cannot be used together", readOnlyFlag, writeFlag)
+	}
+	if writeSet {
+		return !writeFlag, nil
+	}
+	return readOnlyFlag, nil
 }
 
 func runStart(args []string) error {
@@ -103,6 +127,7 @@ func runStart(args []string) error {
 	followerCallsign := fs.String("follower-callsign", "", "Explicit callsign for follower (defaults to model name)")
 	leaderCallsign := fs.String("leader-callsign", "", "Explicit callsign for leader (defaults to model name)")
 	readOnly := fs.Bool("read-only", true, "Start follower in read-only mode")
+	writeMode := fs.Bool("write", false, "Start follower in write-enabled mode with auto-approval (alias for --read-only=false)")
 	cwd := fs.String("cwd", "", "Working directory (defaults to current dir)")
 	direction := fs.String("direction", "horizontal", "Pane split direction (horizontal, vertical)")
 	size := fs.Int("size", 45, "Pane size percentage")
@@ -113,16 +138,18 @@ func runStart(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments %v (note: boolean flags require '=', e.g. --write=false or --read-only=false)", fs.Args())
+	}
 
-	existing, err := loadActiveSession()
-	if err != nil && !errors.Is(err, session.ErrNoActiveSession) {
+	effectiveReadOnly, err := resolveReadOnly(fs, *readOnly, *writeMode)
+	if err != nil {
 		return err
 	}
-	if existing != nil && !*force {
-		return fmt.Errorf("an active session already exists (use 'agent-pair status', 'agent-pair stop', or --force)")
-	}
 
-	// Resolve working directory
+	// Resolve and validate working directory before closing any existing session.
+	// filepath.Abs preserves symlink paths; os.Stat verifies the target exists
+	// and is a directory.
 	targetCwd := *cwd
 	if targetCwd == "" {
 		var err error
@@ -130,6 +157,27 @@ func runStart(args []string) error {
 		if err != nil {
 			return err
 		}
+	} else {
+		absCwd, err := filepath.Abs(targetCwd)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(absCwd)
+		if err != nil {
+			return fmt.Errorf("invalid --cwd %q: %w", *cwd, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("invalid --cwd %q: not a directory", *cwd)
+		}
+		targetCwd = absCwd
+	}
+
+	existing, err := loadActiveSession()
+	if err != nil && !errors.Is(err, session.ErrNoActiveSession) {
+		return err
+	}
+	if existing != nil && !*force {
+		return fmt.Errorf("an active session already exists (use 'agent-pair status', 'agent-pair stop', or --force)")
 	}
 
 	// Resolve multiplexer
@@ -177,7 +225,7 @@ func runStart(args []string) error {
 	cmd, env, err := followerAdapter.BuildLaunchCommand(agent.LaunchOptions{
 		Model:    targetModel,
 		Effort:   targetEffort,
-		ReadOnly: *readOnly,
+		ReadOnly: effectiveReadOnly,
 		Cwd:      targetCwd,
 		Callsign: fCallsign,
 	})
@@ -260,7 +308,7 @@ func runStart(args []string) error {
 		FollowerCallsign: fCallsign,
 		FollowerModel:    targetModel,
 		Cwd:              targetCwd,
-		ReadOnly:         *readOnly,
+		ReadOnly:         effectiveReadOnly,
 		CreatedAt:        time.Now(),
 	}
 	if err := session.Save(sess); err != nil {
@@ -278,7 +326,7 @@ func runStart(args []string) error {
 		// The handshake travels in the same envelope as every other turn, so
 		// its acknowledgement is matched the same way.
 		bootstrap := protocol.FormatTurn(lCallsign, fCallsign,
-			protocol.FormatBootstrapPrompt(lCallsign, fCallsign, targetCwd, turnID, *readOnly), turnID)
+			protocol.FormatBootstrapPrompt(lCallsign, fCallsign, targetCwd, turnID, effectiveReadOnly), turnID)
 		if err := m.SendText(handle, bootstrap); err != nil {
 			return fmt.Errorf("failed to send bootstrap prompt: %w", err)
 		}
@@ -308,6 +356,9 @@ func runStart(args []string) error {
 		}
 
 		if !ackDone {
+			if !effectiveReadOnly {
+				return fmt.Errorf("write-enabled follower %s did not acknowledge the protocol handshake within %ds (check the pane for an unresolved permission or trust dialog)", fCallsign, *timeoutSec)
+			}
 			fmt.Printf("Warning: ACK marker not detected yet, but session is initialized.\n")
 		} else {
 			sess.ResponseBaseline = ackBaseline
@@ -624,7 +675,11 @@ func runModels(args []string) error {
 		return fmt.Errorf("failed to list models for %s: %w", agentName, err)
 	}
 
-	fmt.Printf("Models available for %s:\n", agentName)
+	if agentName == "codex" {
+		fmt.Printf("Cached models for %s (from local cache; not guaranteed entitled):\n", agentName)
+	} else {
+		fmt.Printf("Models available for %s:\n", agentName)
+	}
 	for _, m := range models {
 		fmt.Printf("  - %s\n", m)
 	}
